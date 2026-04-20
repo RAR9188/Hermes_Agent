@@ -157,6 +157,11 @@ HERMES_OVERLAYS: Dict[str, HermesOverlay] = {
         transport="openai_chat",
         base_url_env_var="OLLAMA_BASE_URL",
     ),
+    "zenmux": HermesOverlay(
+        transport="openai_chat",
+        is_aggregator=True,
+        base_url_env_var="ZENMUX_BASE_URL",
+    ),
 }
 
 
@@ -273,6 +278,9 @@ ALIASES: Dict[str, str] = {
     # arcee
     "arcee-ai": "arcee",
     "arceeai": "arcee",
+
+    # zenmux
+    "zenmux.ai": "zenmux",
 
     # Local server aliases → virtual "local" concept (resolved via user config)
     "lmstudio": "lmstudio",
