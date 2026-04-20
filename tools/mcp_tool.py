@@ -962,25 +962,38 @@ class MCPServerTask:
 
         # Snapshot child PIDs before spawning so we can track the new one.
         pids_before = _snapshot_child_pids()
-        async with stdio_client(server_params) as (read_stream, write_stream):
-            # Capture the newly spawned subprocess PID for force-kill cleanup.
-            new_pids = _snapshot_child_pids() - pids_before
+        new_pids: set = set()
+        try:
+            async with stdio_client(server_params) as (read_stream, write_stream):
+                # Capture the newly spawned subprocess PID for force-kill cleanup.
+                new_pids = _snapshot_child_pids() - pids_before
+                if new_pids:
+                    with _lock:
+                        _stdio_pids.update(new_pids)
+                async with ClientSession(read_stream, write_stream, **sampling_kwargs) as session:
+                    await session.initialize()
+                    self.session = session
+                    await self._discover_tools()
+                    self._ready.set()
+                    # stdio transport does not use OAuth, but we still honor
+                    # _reconnect_event (e.g. future manual /mcp refresh) for
+                    # consistency with _run_http.
+                    await self._wait_for_lifecycle_event()
+        finally:
+            # Runs on clean exit, exceptions, AND asyncio cancellation.
+            # If any of the spawned PIDs are still alive, the SDK's
+            # teardown failed (common when the task is cancelled mid-way
+            # on Linux, where setsid() children escape the parent cgroup).
+            # Mark them as orphans so the next cleanup sweep can reap them.
             if new_pids:
                 with _lock:
-                    _stdio_pids.update(new_pids)
-            async with ClientSession(read_stream, write_stream, **sampling_kwargs) as session:
-                await session.initialize()
-                self.session = session
-                await self._discover_tools()
-                self._ready.set()
-                # stdio transport does not use OAuth, but we still honor
-                # _reconnect_event (e.g. future manual /mcp refresh) for
-                # consistency with _run_http.
-                await self._wait_for_lifecycle_event()
-        # Context exited cleanly — subprocess was terminated by the SDK.
-        if new_pids:
-            with _lock:
-                _stdio_pids.difference_update(new_pids)
+                    _stdio_pids.difference_update(new_pids)
+                    for pid in new_pids:
+                        try:
+                            os.kill(pid, 0)  # signal 0: probe liveness only
+                        except (ProcessLookupError, PermissionError, OSError):
+                            continue  # process already exited — nothing to do
+                        _orphan_stdio_pids.add(pid)
 
     async def _run_http(self, config: dict):
         """Run the server using HTTP/StreamableHTTP transport."""
@@ -1482,6 +1495,13 @@ _lock = threading.Lock()
 # fails or times out.  PIDs are added after connection and removed on
 # normal server shutdown.
 _stdio_pids: set = set()
+
+# PIDs that survived their session context exit (SDK teardown failed to
+# terminate them).  These are detected in _run_stdio's finally block and
+# can be cleaned up asynchronously by _kill_orphaned_mcp_children().
+# Separate from _stdio_pids so cleanup sweeps never race with active
+# sessions (e.g. concurrent cron jobs or live user chats).
+_orphan_stdio_pids: set = set()
 
 
 def _snapshot_child_pids() -> set:
@@ -2614,21 +2634,30 @@ def shutdown_mcp_servers():
     _stop_mcp_loop()
 
 
-def _kill_orphaned_mcp_children() -> None:
-    """Best-effort kill of MCP stdio subprocesses that survived loop shutdown.
+def _kill_orphaned_mcp_children(include_active: bool = False) -> None:
+    """Best-effort kill of MCP stdio subprocesses detected as orphans.
 
-    After the MCP event loop is stopped, stdio server subprocesses *should*
-    have been terminated by the SDK's context-manager cleanup.  If the loop
-    was stuck or the shutdown timed out, orphaned children may remain.
+    Orphans are PIDs that survived their session context exit — meaning
+    the SDK's teardown failed to reap the subprocess (common on Linux
+    where stdio_client spawns children via setsid(), making them session
+    leaders that escape the parent cgroup on cancellation).
 
-    Only kills PIDs tracked in ``_stdio_pids`` — never arbitrary children.
+    By default only kills ``_orphan_stdio_pids`` so that concurrent
+    cron jobs and live user chat sessions are never disrupted.
+
+    With ``include_active=True`` also kills every PID in ``_stdio_pids``
+    — used only at final shutdown, after the MCP event loop has stopped
+    and no sessions can still be in flight.
     """
     import signal as _signal
     kill_signal = getattr(_signal, "SIGKILL", _signal.SIGTERM)
 
     with _lock:
-        pids = list(_stdio_pids)
-        _stdio_pids.clear()
+        pids = list(_orphan_stdio_pids)
+        _orphan_stdio_pids.clear()
+        if include_active:
+            pids.extend(_stdio_pids)
+            _stdio_pids.clear()
 
     for pid in pids:
         try:
@@ -2655,5 +2684,6 @@ def _stop_mcp_loop():
         except Exception:
             pass
         # After closing the loop, any stdio subprocesses that survived the
-        # graceful shutdown are now orphaned.  Force-kill them.
-        _kill_orphaned_mcp_children()
+        # graceful shutdown are now orphaned — include active PIDs too
+        # since the loop is gone and no session can still be in flight.
+        _kill_orphaned_mcp_children(include_active=True)
