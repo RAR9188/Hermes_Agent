@@ -64,7 +64,8 @@ export default defineConfig({
   },
   server: {
     proxy: {
-      "/api": BACKEND,
+      // REST + the /api/ws WebSocket (ws: true enables upgrade forwarding).
+      "/api": { target: BACKEND, ws: true },
     },
   },
 });

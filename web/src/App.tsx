@@ -1,46 +1,48 @@
-import { useMemo } from "react";
-import { Routes, Route, NavLink, Navigate } from "react-router-dom";
+import { Cell, Grid, SelectionSwitcher, Typography } from "@nous-research/ui";
 import {
   Activity,
   BarChart3,
   Clock,
+  Code,
+  Database,
+  Eye,
   FileText,
+  Globe,
+  Heart,
   KeyRound,
   MessageSquare,
   Package,
-  Settings,
   Puzzle,
-  Sparkles,
-  Terminal,
-  Globe,
-  Database,
+  Settings,
   Shield,
+  Sparkles,
+  Star,
+  Terminal,
   Wrench,
   Zap,
-  Heart,
-  Star,
-  Code,
-  Eye,
 } from "lucide-react";
-import { Cell, Grid, SelectionSwitcher, Typography } from "@nous-research/ui";
-import { cn } from "@/lib/utils";
+import { useMemo } from "react";
+import { Link, NavLink, Navigate, Route, Routes } from "react-router-dom";
 import { Backdrop } from "@/components/Backdrop";
-import StatusPage from "@/pages/StatusPage";
-import ConfigPage from "@/pages/ConfigPage";
-import EnvPage from "@/pages/EnvPage";
-import SessionsPage from "@/pages/SessionsPage";
-import LogsPage from "@/pages/LogsPage";
-import AnalyticsPage from "@/pages/AnalyticsPage";
-import CronPage from "@/pages/CronPage";
-import SkillsPage from "@/pages/SkillsPage";
 import { LanguageSwitcher } from "@/components/LanguageSwitcher";
 import { ThemeSwitcher } from "@/components/ThemeSwitcher";
 import { useI18n } from "@/i18n";
-import { usePlugins } from "@/plugins";
+import { cn } from "@/lib/utils";
+import AnalyticsPage from "@/pages/AnalyticsPage";
+import ChatPage from "@/pages/ChatPage";
+import ConfigPage from "@/pages/ConfigPage";
+import CronPage from "@/pages/CronPage";
+import EnvPage from "@/pages/EnvPage";
+import LogsPage from "@/pages/LogsPage";
+import SessionsPage from "@/pages/SessionsPage";
+import SkillsPage from "@/pages/SkillsPage";
+import StatusPage from "@/pages/StatusPage";
 import type { RegisteredPlugin } from "@/plugins";
+import { usePlugins } from "@/plugins";
 
 const BUILTIN_NAV: NavItem[] = [
   { path: "/", labelKey: "status", label: "Status", icon: Activity },
+  { path: "/chat", label: "Chat", icon: Terminal },
   {
     path: "/sessions",
     labelKey: "sessions",
@@ -60,8 +62,6 @@ const BUILTIN_NAV: NavItem[] = [
   { path: "/env", labelKey: "keys", label: "Keys", icon: KeyRound },
 ];
 
-// Plugins can reference any of these by name in their manifest — keeps bundle
-// size sane vs. importing the full lucide-react set.
 const ICON_MAP: Record<string, React.ComponentType<{ className?: string }>> = {
   Activity,
   BarChart3,
@@ -153,14 +153,20 @@ export default function App() {
               }}
             >
               <Cell className="flex items-center !p-0 !px-3 sm:!px-5">
-                <Typography
-                  className="font-bold text-[1.0625rem] sm:text-[1.125rem] leading-[0.95] tracking-[0.0525rem] text-midground"
-                  style={{ mixBlendMode: "plus-lighter" }}
+                <Link
+                  to="/"
+                  aria-label="Hermes Agent — home"
+                  className="flex h-full items-center transition-opacity hover:opacity-80 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-midground"
                 >
-                  Hermes
-                  <br />
-                  Agent
-                </Typography>
+                  <Typography
+                    className="font-bold text-[1.0625rem] sm:text-[1.125rem] leading-[0.95] tracking-[0.0525rem] text-midground"
+                    style={{ mixBlendMode: "plus-lighter" }}
+                  >
+                    Hermes
+                    <br />
+                    Agent
+                  </Typography>
+                </Link>
               </Cell>
 
               {navItems.map(({ path, label, labelKey, icon: Icon }) => (
@@ -230,6 +236,7 @@ export default function App() {
       <main className="relative z-2 mx-auto w-full max-w-[1600px] flex-1 px-3 sm:px-6 pt-16 sm:pt-20 pb-4 sm:pb-8">
         <Routes>
           <Route path="/" element={<StatusPage />} />
+          <Route path="/chat" element={<ChatPage />} />
           <Route path="/sessions" element={<SessionsPage />} />
           <Route path="/analytics" element={<AnalyticsPage />} />
           <Route path="/logs" element={<LogsPage />} />
