@@ -1201,6 +1201,12 @@ class SlackAdapter(BasePlatformAdapter):
             media_types=media_types,
             reply_to_message_id=thread_ts if thread_ts != ts else None,
             channel_prompt=_channel_prompt,
+            # In group channels, messages that flow through here without a
+            # direct @mention (thread continuity, existing session, etc.) are
+            # not explicitly addressed to the bot. Silence is a valid response,
+            # so the agent's empty/thinking-only retry loop should honor it.
+            # DMs and explicit @mentions always expect a reply. (#13248)
+            silence_allowed=(not is_dm) and (not is_mentioned),
         )
 
         # Only react when bot is directly addressed (DM or @mention).
