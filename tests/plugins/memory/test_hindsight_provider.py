@@ -516,6 +516,21 @@ class TestSyncTurn:
             provider._sync_thread.join(timeout=5.0)
         # Should not raise
 
+    def test_sync_turn_preserves_unicode(self, provider):
+        """Non-ASCII text (CJK, ZWJ emoji) must survive JSON round-trip intact."""
+        user_msg = "안녕 こんにちは 你好"
+        asst_msg = "👨‍👩‍👧‍👦 family"
+        provider.sync_turn(user_msg, asst_msg)
+        if provider._sync_thread:
+            provider._sync_thread.join(timeout=5.0)
+        # Verify the serialized JSON preserves non-ASCII characters as-is,
+        # not as \uXXXX escape sequences (which json.loads would silently decode).
+        content = self._get_retain_content(provider)
+        assert "안녕" in content
+        assert "こんにちは" in content
+        assert "你好" in content
+        assert "👨‍👩‍👧‍👦" in content
+
 
 # ---------------------------------------------------------------------------
 # System prompt tests
