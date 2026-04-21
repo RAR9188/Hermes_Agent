@@ -1,6 +1,7 @@
 """Tests for API-key provider support (z.ai/GLM, Kimi, MiniMax, AI Gateway)."""
 
 import os
+from unittest.mock import patch
 
 import pytest
 
@@ -960,15 +961,17 @@ class TestHuggingFaceModels:
         assert main_models["huggingface"] == models_models["huggingface"]
 
     def test_model_metadata_has_context_lengths(self):
-        """Every HF model should have a context length entry."""
+        """Every HF model should resolve to a positive context length."""
         from hermes_cli.models import _PROVIDER_MODELS
-        from agent.model_metadata import DEFAULT_CONTEXT_LENGTHS
-        lower_keys = {k.lower() for k in DEFAULT_CONTEXT_LENGTHS}
+        from agent.model_metadata import get_model_context_length
         hf_models = _PROVIDER_MODELS["huggingface"]
-        for model in hf_models:
-            assert model.lower() in lower_keys, (
-                f"HF model {model!r} missing from DEFAULT_CONTEXT_LENGTHS"
-            )
+        with patch("agent.models_dev.lookup_models_dev_context", return_value=None), \
+             patch("agent.model_metadata.fetch_model_metadata", return_value={}):
+            for model in hf_models:
+                context = get_model_context_length(model, provider="huggingface")
+                assert isinstance(context, int) and context > 0, (
+                    f"HF model {model!r} failed to resolve a positive context length"
+                )
 
     def test_models_use_org_name_format(self):
         """HF models should use org/name format (e.g. Qwen/Qwen3-235B)."""

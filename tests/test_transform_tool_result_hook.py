@@ -173,6 +173,11 @@ def test_transform_tool_result_integration_with_real_plugin(monkeypatch, tmp_pat
         encoding="utf-8",
     )
 
+    (hermes_home / "config.yaml").write_text(
+        "_config_version: 21\nplugins:\n  enabled:\n    - transform_result_canon\n",
+        encoding="utf-8",
+    )
+    plugins_mod._plugin_manager = plugins_mod.PluginManager()
     plugins_mod.discover_plugins()
 
     out = _run_handle_function_call(
