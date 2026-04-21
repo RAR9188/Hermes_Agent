@@ -7272,8 +7272,8 @@ class AIAgent:
         )
 
     def _is_qwen_portal(self) -> bool:
-        """Return True when the base URL targets Qwen Portal."""
-        return "portal.qwen.ai" in self._base_url_lower
+        """Return True when the base URL targets Qwen Portal or DashScope compatible endpoint."""
+        return "portal.qwen.ai" in self._base_url_lower or "dashscope.aliyuncs.com" in self._base_url_lower
 
     def _qwen_prepare_chat_messages(self, api_messages: list) -> list:
         prepared = copy.deepcopy(api_messages)
