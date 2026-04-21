@@ -185,6 +185,11 @@ def test_terminal_output_transform_integration_with_real_plugin(monkeypatch, tmp
         encoding="utf-8",
     )
 
+    (hermes_home / "config.yaml").write_text(
+        "_config_version: 21\nplugins:\n  enabled:\n    - terminal_transform\n",
+        encoding="utf-8",
+    )
+    plugins_mod._plugin_manager = plugins_mod.PluginManager()
     plugins_mod.discover_plugins()
 
     long_output = "X" * 60000
