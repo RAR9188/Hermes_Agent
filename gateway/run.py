@@ -4416,6 +4416,7 @@ class GatewayRunner:
                 run_generation=run_generation,
                 event_message_id=event.message_id,
                 channel_prompt=event.channel_prompt,
+                silence_allowed=getattr(event, "silence_allowed", False),
             )
 
             # Stop persistent typing indicator now that the agent is done
@@ -4450,11 +4451,18 @@ class GatewayRunner:
             # prefill, empty-retry, fallback).  Sending the raw sentinel
             # looks like a bug; a short explanation is more helpful.
             if response == "(empty)":
-                response = (
-                    "⚠️ The model returned no response after processing tool "
-                    "results. This can happen with some models — try again or "
-                    "rephrase your question."
-                )
+                if getattr(event, "silence_allowed", False):
+                    # Intentional silence in a group channel (bot was not
+                    # addressed). Suppress the warning sentinel entirely —
+                    # sending anything would violate the silence contract.
+                    # (#13248)
+                    response = ""
+                else:
+                    response = (
+                        "⚠️ The model returned no response after processing tool "
+                        "results. This can happen with some models — try again or "
+                        "rephrase your question."
+                    )
             agent_messages = agent_result.get("messages", [])
             _response_time = time.time() - _msg_start_time
             _api_calls = agent_result.get("api_calls", 0)
@@ -4488,28 +4496,37 @@ class GatewayRunner:
                 error_detail = agent_result.get("error", "unknown error")
                 error_str = str(error_detail).lower()
 
-                # Detect context-overflow failures and give specific guidance.
-                # Generic 400 "Error" from Anthropic with large sessions is the
-                # most common cause of this (#1630).
-                _is_ctx_fail = any(p in error_str for p in (
-                    "context", "token", "too large", "too long",
-                    "exceed", "payload",
-                )) or (
-                    "400" in error_str
-                    and len(history) > 50
-                )
-
-                if _is_ctx_fail:
-                    response = (
-                        "⚠️ Session too large for the model's context window.\n"
-                        "Use /compact to compress the conversation, or "
-                        "/reset to start fresh."
+                # Silence contract: in non-addressed group messages, don't
+                # leak failure telemetry to the channel. Log and drop. (#13248)
+                if getattr(event, "silence_allowed", False):
+                    logger.warning(
+                        "silence_allowed turn failed — suppressing error surface: %s",
+                        str(error_detail)[:300],
                     )
+                    response = ""
                 else:
-                    response = (
-                        f"The request failed: {str(error_detail)[:300]}\n"
-                        "Try again or use /reset to start a fresh session."
+                    # Detect context-overflow failures and give specific guidance.
+                    # Generic 400 "Error" from Anthropic with large sessions is the
+                    # most common cause of this (#1630).
+                    _is_ctx_fail = any(p in error_str for p in (
+                        "context", "token", "too large", "too long",
+                        "exceed", "payload",
+                    )) or (
+                        "400" in error_str
+                        and len(history) > 50
                     )
+
+                    if _is_ctx_fail:
+                        response = (
+                            "⚠️ Session too large for the model's context window.\n"
+                            "Use /compact to compress the conversation, or "
+                            "/reset to start fresh."
+                        )
+                    else:
+                        response = (
+                            f"The request failed: {str(error_detail)[:300]}\n"
+                            "Try again or use /reset to start a fresh session."
+                        )
 
             # If the agent's session_id changed during compression, update
             # session_entry so transcript writes below go to the right session.
@@ -9142,6 +9159,7 @@ class GatewayRunner:
         _interrupt_depth: int = 0,
         event_message_id: Optional[str] = None,
         channel_prompt: Optional[str] = None,
+        silence_allowed: bool = False,
     ) -> Dict[str, Any]:
         """
         Run the agent with the given message and context.
@@ -9481,6 +9499,14 @@ class GatewayRunner:
 
         def _status_callback_sync(event_type: str, message: str) -> None:
             if not _status_adapter or not _run_still_current():
+                return
+            # When the inbound message wasn't directly addressed to the bot
+            # (group channel, no @mention), suppress all status telemetry.
+            # Silence is a valid outcome; posting retry/fallback/compression
+            # warnings to the channel violates that and spams users who
+            # weren't even talking to us. Status still logs internally via
+            # the logger call inside _emit_status. (#13248)
+            if silence_allowed:
                 return
             try:
                 asyncio.run_coroutine_threadsafe(
@@ -9979,7 +10005,7 @@ class GatewayRunner:
             _approval_session_token = set_current_session_key(_approval_session_key)
             register_gateway_notify(_approval_session_key, _approval_notify_sync)
             try:
-                result = agent.run_conversation(message, conversation_history=agent_history, task_id=session_id)
+                result = agent.run_conversation(message, conversation_history=agent_history, task_id=session_id, silence_allowed=silence_allowed)
             finally:
                 unregister_gateway_notify(_approval_session_key)
                 reset_current_session_key(_approval_session_token)
