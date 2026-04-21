@@ -2,6 +2,7 @@
 
 import yaml
 import pytest
+from types import SimpleNamespace
 
 from gateway.config import Platform
 from gateway.platforms.base import MessageEvent, MessageType
@@ -17,12 +18,33 @@ def _make_runner():
     return runner
 
 
+class _FakeTelegramAdapter:
+    def __init__(self):
+        self.calls = []
+
+    async def send_model_picker(self, **kwargs):
+        self.calls.append(kwargs)
+        return SimpleNamespace(success=True, message_id="1")
+
+
 def _make_event(text="/model"):
     return MessageEvent(
         text=text,
         message_type=MessageType.TEXT,
         source=SessionSource(platform=Platform.TELEGRAM, chat_id="12345", chat_type="dm"),
     )
+
+
+def _provider(slug: str, name: str, total_models: int = 1):
+    return {
+        "slug": slug,
+        "name": name,
+        "is_current": False,
+        "is_user_defined": False,
+        "models": [f"{slug}-model"],
+        "total_models": total_models,
+        "source": "built-in",
+    }
 
 
 @pytest.mark.asyncio
@@ -61,3 +83,90 @@ async def test_handle_model_command_lists_saved_custom_provider(tmp_path, monkey
     assert "Local (127.0.0.1:4141)" in result
     assert "custom:local-(127.0.0.1:4141)" in result
     assert "rotator-openrouter-coding" in result
+
+
+@pytest.mark.asyncio
+async def test_handle_model_command_shows_all_telegram_picker_providers(tmp_path, monkeypatch):
+    hermes_home = tmp_path / ".hermes"
+    hermes_home.mkdir()
+    (hermes_home / "config.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "model": {
+                    "default": "gpt-5.4",
+                    "provider": "openrouter",
+                    "base_url": "https://openrouter.ai/api/v1",
+                },
+                "providers": {},
+                "custom_providers": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    import gateway.run as gateway_run
+
+    monkeypatch.setattr(gateway_run, "_hermes_home", hermes_home)
+    monkeypatch.setattr(
+        "hermes_cli.model_switch.list_authenticated_providers",
+        lambda **kwargs: [
+            _provider("openai-codex", "ChatGPT Codex CLI", 3),
+            _provider("ollama-cloud", "Ollama Cloud", 5),
+            _provider("anthropic", "Anthropic", 7),
+        ],
+    )
+
+    adapter = _FakeTelegramAdapter()
+    runner = _make_runner()
+    runner.adapters = {Platform.TELEGRAM: adapter}
+
+    result = await runner._handle_model_command(_make_event())
+
+    assert result is None
+    providers = adapter.calls[0]["providers"]
+    slugs = [p["slug"] for p in providers]
+    assert slugs == ["openai-codex", "ollama-cloud", "anthropic"]
+    assert [p["name"] for p in providers] == [
+        "ChatGPT Codex CLI",
+        "Ollama Cloud",
+        "Anthropic",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_handle_model_command_shows_all_telegram_fallback_text_list(tmp_path, monkeypatch):
+    hermes_home = tmp_path / ".hermes"
+    hermes_home.mkdir()
+    (hermes_home / "config.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "model": {
+                    "default": "gpt-5.4",
+                    "provider": "openrouter",
+                    "base_url": "https://openrouter.ai/api/v1",
+                },
+                "providers": {},
+                "custom_providers": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    import gateway.run as gateway_run
+
+    monkeypatch.setattr(gateway_run, "_hermes_home", hermes_home)
+    monkeypatch.setattr(
+        "hermes_cli.model_switch.list_authenticated_providers",
+        lambda **kwargs: [
+            _provider("openai-codex", "ChatGPT Codex CLI", 3),
+            _provider("ollama-cloud", "Ollama Cloud", 5),
+            _provider("anthropic", "Anthropic", 7),
+        ],
+    )
+
+    result = await _make_runner()._handle_model_command(_make_event())
+
+    assert result is not None
+    assert "ChatGPT Codex CLI" in result
+    assert "Ollama Cloud" in result
+    assert "Anthropic" in result

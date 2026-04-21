@@ -1042,6 +1042,7 @@ def list_authenticated_providers(
     # produces two picker rows: one bare-slug ("openrouter") from section 3
     # and one "custom:openrouter" from section 4, both labelled identically.
     _section3_emitted_pairs: set = set()
+    seen_provider_keys: set[str] = set()
     if user_providers and isinstance(user_providers, dict):
         for ep_name, ep_cfg in user_providers.items():
             if not isinstance(ep_cfg, dict):
@@ -1094,6 +1095,7 @@ def list_authenticated_providers(
                 "source": "user-config",
                 "api_url": api_url,
             })
+            seen_provider_keys.add(str(ep_name).strip().lower())
             seen_slugs.add(ep_name.lower())
             seen_slugs.add(custom_provider_slug(display_name).lower())
             _pair = (
@@ -1130,6 +1132,9 @@ def list_authenticated_providers(
                 continue
 
             slug = custom_provider_slug(display_name)
+            provider_key = str(entry.get("provider_key", "") or "").strip().lower()
+            if provider_key and provider_key in seen_provider_keys:
+                continue
             if slug not in groups:
                 groups[slug] = {
                     "name": display_name,
