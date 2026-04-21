@@ -416,9 +416,28 @@ function Install-Repository {
         if (Test-Path "$InstallDir\.git") {
             Write-Info "Existing installation found, updating..."
             Push-Location $InstallDir
+            $statusOutput = @(git status --porcelain 2>$null)
+            $statusRelevant = @($statusOutput | Where-Object {
+                $_ -notmatch '^\?\?\s+package-lock\.json$' -and
+                $_ -notmatch '^\s*M\s+package-lock\.json$' -and
+                $_ -notmatch '^\?\?\s+scripts/whatsapp-bridge/package-lock\.json$' -and
+                $_ -notmatch '^\s*M\s+scripts/whatsapp-bridge/package-lock\.json$'
+            })
             git -c windows.appendAtomically=false fetch origin
             git -c windows.appendAtomically=false checkout $Branch
-            git -c windows.appendAtomically=false pull origin $Branch
+
+            if ($statusRelevant.Count -gt 0) {
+                Write-Warn "Local changes detected in existing install - skipping git pull"
+            } else {
+                try {
+                    git -c windows.appendAtomically=false pull --rebase origin $Branch
+                    if ($LASTEXITCODE -ne 0) {
+                        Write-Warn "Git update failed - continuing with existing checkout"
+                    }
+                } catch {
+                    Write-Warn "Git update failed - continuing with existing checkout"
+                }
+            }
             Pop-Location
         } else {
             Write-Err "Directory exists but is not a git repository: $InstallDir"
@@ -550,11 +569,67 @@ function Install-Dependencies {
         $env:VIRTUAL_ENV = "$InstallDir\venv"
     }
     
+    $mainInstallArgs = @("pip", "install")
+    $fallbackInstallArgs = @("pip", "install")
+    $submoduleInstallArgs = @("pip", "install")
+
+    if ($NoVenv) {
+        $mainInstallArgs += "--system"
+        $fallbackInstallArgs += "--system"
+        $submoduleInstallArgs += "--system"
+    }
+
+    $mainInstallArgs += @("-e", ".[all]")
+    $fallbackInstallArgs += @("-e", ".")
+    $submoduleInstallArgs += @("-e", ".\tinker-atropos")
+
+    function Invoke-UvAndCapture {
+        param([string[]]$UvArgs)
+
+        $stdoutPath = Join-Path $env:TEMP ([System.Guid]::NewGuid().ToString() + '-uv-out.txt')
+        $stderrPath = Join-Path $env:TEMP ([System.Guid]::NewGuid().ToString() + '-uv-err.txt')
+
+        try {
+            $proc = Start-Process -FilePath $UvCmd -ArgumentList $UvArgs -WorkingDirectory $InstallDir -NoNewWindow -Wait -PassThru -RedirectStandardOutput $stdoutPath -RedirectStandardError $stderrPath
+            $stdout = if (Test-Path $stdoutPath) { Get-Content -Raw -Path $stdoutPath } else { '' }
+            $stderr = if (Test-Path $stderrPath) { Get-Content -Raw -Path $stderrPath } else { '' }
+
+            return [pscustomobject]@{
+                ExitCode = $proc.ExitCode
+                StdOut = $stdout
+                StdErr = $stderr
+            }
+        } finally {
+            Remove-Item -Force $stdoutPath -ErrorAction SilentlyContinue
+            Remove-Item -Force $stderrPath -ErrorAction SilentlyContinue
+        }
+    }
+
     # Install main package with all extras
-    try {
-        & $UvCmd pip install -e ".[all]" 2>&1 | Out-Null
-    } catch {
-        & $UvCmd pip install -e "." | Out-Null
+    $mainInstalled = $false
+    $mainResult = Invoke-UvAndCapture -UvArgs $mainInstallArgs
+    if ($mainResult.ExitCode -eq 0) {
+        $mainInstalled = $true
+    } else {
+        Write-Warn "Primary dependency install failed - retrying with minimal extras"
+        if ($mainResult.StdOut) { Write-Host $mainResult.StdOut }
+        if ($mainResult.StdErr) { Write-Host $mainResult.StdErr }
+    }
+
+    if (-not $mainInstalled) {
+        $fallbackResult = Invoke-UvAndCapture -UvArgs $fallbackInstallArgs
+        if ($fallbackResult.ExitCode -eq 0) {
+            $mainInstalled = $true
+        } else {
+            Write-Warn "Fallback dependency install failed"
+            if ($fallbackResult.StdOut) { Write-Host $fallbackResult.StdOut }
+            if ($fallbackResult.StdErr) { Write-Host $fallbackResult.StdErr }
+        }
+    }
+
+    if (-not $mainInstalled) {
+        Pop-Location
+        throw "Failed to install the main Hermes package dependencies."
     }
     
     Write-Success "Main package installed"
@@ -563,8 +638,14 @@ function Install-Dependencies {
     Write-Info "Installing tinker-atropos (RL training backend)..."
     if (Test-Path "tinker-atropos\pyproject.toml") {
         try {
-            & $UvCmd pip install -e ".\tinker-atropos" 2>&1 | Out-Null
-            Write-Success "tinker-atropos installed"
+            $submoduleResult = Invoke-UvAndCapture -UvArgs $submoduleInstallArgs
+            if ($submoduleResult.StdOut) { Write-Host $submoduleResult.StdOut }
+            if ($submoduleResult.StdErr) { Write-Host $submoduleResult.StdErr }
+            if ($LASTEXITCODE -eq 0) {
+                Write-Success "tinker-atropos installed"
+            } else {
+                Write-Warn "tinker-atropos install failed (RL tools may not work)"
+            }
         } catch {
             Write-Warn "tinker-atropos install failed (RL tools may not work)"
         }
