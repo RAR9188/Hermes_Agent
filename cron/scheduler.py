@@ -529,9 +529,20 @@ def _run_job_script(script_path: str) -> tuple[bool, str]:
 
     script_timeout = _get_script_timeout()
 
+    # Choose interpreter: honor shebang for executable scripts (so .sh, .pl,
+    # etc. work), and fall back to the current Python for plain .py files or
+    # non-executable scripts. This matches user expectations — a bash script
+    # with `#!/usr/bin/env bash` should run as bash, not Python.
+    if os.access(str(path), os.X_OK):
+        cmd = [str(path)]
+    elif path.suffix.lower() in {".sh", ".bash"}:
+        cmd = ["/bin/bash", str(path)]
+    else:
+        cmd = [sys.executable, str(path)]
+
     try:
         result = subprocess.run(
-            [sys.executable, str(path)],
+            cmd,
             capture_output=True,
             text=True,
             timeout=script_timeout,
