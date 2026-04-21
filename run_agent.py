@@ -2290,7 +2290,9 @@ class AIAgent:
         passed as a per-call ``timeout=`` kwarg, overriding the client-level
         timeout the AIAgent.__init__ path configured.
         """
-        cfg = get_provider_request_timeout(self.provider, self.model)
+        provider = getattr(self, "provider", "")
+        model = getattr(self, "model", "")
+        cfg = get_provider_request_timeout(provider, model)
         if cfg is not None:
             return cfg
         return float(os.getenv("HERMES_API_TIMEOUT", 1800.0))
@@ -2309,7 +2311,9 @@ class AIAgent:
         explicitly configured a stale timeout, such as auto-disabling the
         detector for local endpoints.
         """
-        cfg = get_provider_stale_timeout(self.provider, self.model)
+        provider = getattr(self, "provider", "")
+        model = getattr(self, "model", "")
+        cfg = get_provider_stale_timeout(provider, model)
         if cfg is not None:
             return cfg, False
 
@@ -2322,7 +2326,7 @@ class AIAgent:
     def _compute_non_stream_stale_timeout(self, messages: list[dict[str, Any]]) -> float:
         """Compute the effective non-stream stale timeout for this request."""
         stale_base, uses_implicit_default = self._resolved_api_call_stale_timeout_base()
-        base_url = getattr(self, "_base_url", None) or self.base_url or ""
+        base_url = getattr(self, "_base_url", "") or ""
         if uses_implicit_default and base_url and is_local_endpoint(base_url):
             return float("inf")
 
