@@ -29,6 +29,7 @@ from contextvars import copy_context
 from pathlib import Path
 from datetime import datetime
 from typing import Dict, Optional, Any, List
+from agent.redact import RedactingFormatter
 
 from agent.account_usage import fetch_account_usage, render_account_usage_lines
 
