@@ -959,14 +959,27 @@ def _reset_session_agent(sid: str, session: dict) -> dict:
     return info
 
 
+def _resolve_provider() -> str:
+    """Return the configured provider from config.yaml model.provider, or ''."""
+    env = os.environ.get("HERMES_PROVIDER", "")
+    if env:
+        return env
+    m = _load_cfg().get("model", "")
+    if isinstance(m, dict):
+        return m.get("provider", "") or ""
+    return ""
+
+
 def _make_agent(sid: str, key: str, session_id: str | None = None):
     from run_agent import AIAgent
     cfg = _load_cfg()
     system_prompt = cfg.get("agent", {}).get("system_prompt", "") or ""
     if not system_prompt:
         system_prompt = _resolve_personality_prompt(cfg)
+    _provider = _resolve_provider()
     return AIAgent(
         model=_resolve_model(),
+        provider=_provider or None,
         quiet_mode=True,
         verbose_logging=_load_tool_progress_mode() == "verbose",
         reasoning_config=_load_reasoning_config(),
@@ -1515,6 +1528,7 @@ def _(rid, params: dict) -> dict:
                     getattr(agent, "model", "") or _resolve_model(),
                     base_url=getattr(agent, "base_url", "") or "",
                     api_key=getattr(agent, "api_key", "") or "",
+                    provider=getattr(agent, "provider", "") or "",
                 )
                 ctx = preprocess_context_references(
                     prompt,
