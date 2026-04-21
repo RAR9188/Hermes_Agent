@@ -5704,9 +5704,9 @@ def _cmd_update_impl(args, gateway_mode: bool):
         # Write exit code *before* the gateway restart attempt.
         # When running as ``hermes update --gateway`` (spawned by the gateway's
         # /update command), this process lives inside the gateway's systemd
-        # cgroup.  ``systemctl restart hermes-gateway`` kills everything in the
-        # cgroup (KillMode=mixed → SIGKILL to remaining processes), including
-        # us and the wrapping bash shell.  The shell never reaches its
+        # cgroup. ``systemctl restart hermes-gateway`` kills the remaining
+        # processes in that cgroup during teardown, including us and the
+        # wrapping bash shell. The shell never reaches its
         # ``printf $status > .update_exit_code`` epilogue, so the exit-code
         # marker file is never created.  The new gateway's update watcher then
         # polls for 30 minutes and sends a spurious timeout message.
