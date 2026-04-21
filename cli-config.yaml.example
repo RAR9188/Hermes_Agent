@@ -920,30 +920,37 @@ display:
 #   redact_pii: false
 
 # =============================================================================
-# Yuanbao (元宝 IM Bot) Platform Configuration
+# Shell-script hooks
 # =============================================================================
-# Connect to Tencent Yuanbao IM Bot via WebSocket long-connection.
-# Required: YUANBAO_APP_ID and YUANBAO_APP_SECRET in .env
-#           (or configure under platforms.yuanbao.extra below)
+# Register shell scripts as plugin-hook callbacks.  Each entry is executed as
+# a subprocess (shell=False, shlex.split) with a JSON payload on stdin.  On
+# stdout the script may return JSON that either blocks the tool call or
+# injects context into the next LLM call.
 #
-# Environment variables (recommended — avoids storing secrets in this file):
-#   YUANBAO_APP_ID          - App ID for sign-token API authentication
-#   YUANBAO_APP_SECRET      - App Secret for HMAC signing
-#   YUANBAO_BOT_ID          - Bot account ID (optional, returned by sign-token)
-#   YUANBAO_WS_URL          - WebSocket URL (e.g. wss://your-ws-gateway)
-#   YUANBAO_API_DOMAIN      - API domain (e.g. https://bot.yuanbao.tencent.com)
-#   YUANBAO_HOME_CHANNEL    - Default home channel chat ID
+# Valid events (mirror hermes_cli.plugins.VALID_HOOKS):
+#   pre_tool_call, post_tool_call, pre_llm_call, post_llm_call,
+#   pre_api_request, post_api_request, on_session_start, on_session_end,
+#   on_session_finalize, on_session_reset, subagent_stop
 #
-# platforms:
-#   yuanbao:
-#     enabled: true
-#     extra:
-#       app_id: "your-app-id"                        # App ID for sign-token API auth
-#       app_secret: "your-app-secret"                # App Secret for HMAC signing
-#       bot_id: "your-bot-id"                        # Bot account ID (optional, returned by sign-token)
-#       ws_url: "wss://your-ws-gateway"              # WebSocket URL
-#       api_domain: "https://bot.yuanbao.tencent.com"  # API domain
-#     # home_channel:
-#     #   platform: yuanbao
-#     #   chat_id: "your-home-chat-id"
-#     #   name: "Home"
+# First-use consent: each (event, command) pair prompts once on a TTY, then
+# is persisted to ~/.hermes/shell-hooks-allowlist.json.  Non-interactive
+# runs (gateway, cron) need --accept-hooks, HERMES_ACCEPT_HOOKS=1, or the
+# hooks_auto_accept key below.
+#
+# See website/docs/user-guide/features/hooks.md for the full JSON wire
+# protocol and worked examples.
+#
+# hooks:
+#   pre_tool_call:
+#     - matcher: "terminal"
+#       command: "~/.hermes/agent-hooks/block-rm-rf.sh"
+#       timeout: 10
+#   post_tool_call:
+#     - matcher: "write_file|patch"
+#       command: "~/.hermes/agent-hooks/auto-format.sh"
+#   pre_llm_call:
+#     - command: "~/.hermes/agent-hooks/inject-cwd-context.sh"
+#   subagent_stop:
+#     - command: "~/.hermes/agent-hooks/log-orchestration.sh"
+#
+# hooks_auto_accept: false
