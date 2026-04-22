@@ -53,6 +53,14 @@ from hermes_cli.timeouts import (
     get_provider_stale_timeout,
 )
 
+# NOX Integration for automatic validation and optimization
+try:
+    from agent.nox_integration import apply_nox_validation, should_apply_nox, get_nox_metadata
+    NOX_AVAILABLE = True
+except ImportError:
+    NOX_AVAILABLE = False
+    logger.warning("NOX integration not available - automatic validation disabled")
+
 _hermes_home = get_hermes_home()
 _project_env = Path(__file__).parent / '.env'
 _loaded_env_paths = load_hermes_dotenv(hermes_home=_hermes_home, project_env=_project_env)
@@ -95,6 +103,7 @@ from agent.model_metadata import (
     save_context_length, is_local_endpoint,
     query_ollama_num_ctx,
 )
+from agent.rate_limiter import make_registry as _make_rate_limiter_registry
 from agent.context_compressor import ContextCompressor
 from agent.subdirectory_hints import SubdirectoryHintTracker
 from agent.prompt_caching import apply_anthropic_cache_control
@@ -1406,12 +1415,19 @@ class AIAgent:
             _agent_cfg = _load_agent_config()
         except Exception:
             _agent_cfg = {}
+        # Initialize rate limiter registry
+        try:
+            self._rl_registry = _make_rate_limiter_registry(_agent_cfg)
+            logger.info(f"Rate limiter registry initialized: default_rpm={_agent_cfg.get('rate_limit', {}).get('requests_per_minute', 0)}, providers={_agent_cfg.get('rate_limit', {}).get('providers', {})}")
+        except Exception as exc:
+            logger.error(f"Failed to initialize rate limiter registry: {exc}")
+            self._rl_registry = None
         # Cache only the derived auxiliary compression context override that is
         # needed later by the startup feasibility check.  Avoid exposing a
         # broad pseudo-public config object on the agent instance.
         self._aux_compression_context_length_config = None
 
-        # Persistent memory (MEMORY.md + USER.md) -- loaded from disk
+        # Persistent memory (MEMORY.md + USER.md) — loaded from disk
         self._memory_store = None
         self._memory_enabled = False
         self._user_profile_enabled = False
@@ -5167,6 +5183,17 @@ class AIAgent:
 
         def _call():
             try:
+                # Apply rate limiting before making the API call
+                if self._rl_registry is not None:
+                    limiter = self._rl_registry.resolve(self.provider)
+                    wait_time = limiter.acquire()
+                    if wait_time > 0:
+                        logger.info(f"Rate limiter waited {wait_time:.2f}s for provider {self.provider} (RPM: {limiter.rpm})")
+                    else:
+                        logger.debug(f"Rate limiter: no wait needed for provider {self.provider} (RPM: {limiter.rpm})")
+                else:
+                    logger.warning("Rate limiter registry not initialized - skipping rate limiting")
+
                 if self.api_mode == "codex_responses":
                     request_client_holder["client"] = self._create_request_openai_client(reason="codex_stream_request")
                     result["response"] = self._run_codex_stream(
@@ -5436,6 +5463,17 @@ class AIAgent:
 
             def _bedrock_call():
                 try:
+                    # Apply rate limiting before making the API call
+                    if self._rl_registry is not None:
+                        limiter = self._rl_registry.resolve(self.provider)
+                        wait_time = limiter.acquire()
+                        if wait_time > 0:
+                            logger.info(f"Rate limiter waited {wait_time:.2f}s for provider {self.provider} (RPM: {limiter.rpm})")
+                        else:
+                            logger.debug(f"Rate limiter: no wait needed for provider {self.provider} (RPM: {limiter.rpm})")
+                    else:
+                        logger.warning("Rate limiter registry not initialized - skipping rate limiting")
+
                     from agent.bedrock_adapter import (
                         _get_bedrock_runtime_client,
                         stream_converse_with_callbacks,
@@ -5497,6 +5535,17 @@ class AIAgent:
 
         def _call_chat_completions():
             """Stream a chat completions response."""
+            # Apply rate limiting before making the API call
+            if self._rl_registry is not None:
+                limiter = self._rl_registry.resolve(self.provider)
+                wait_time = limiter.acquire()
+                if wait_time > 0:
+                    logger.info(f"Rate limiter waited {wait_time:.2f}s for provider {self.provider} (RPM: {limiter.rpm})")
+                else:
+                    logger.debug(f"Rate limiter: no wait needed for provider {self.provider} (RPM: {limiter.rpm})")
+            else:
+                logger.warning("Rate limiter registry not initialized - skipping rate limiting")
+
             import httpx as _httpx
             # Per-provider / per-model request_timeout_seconds (from config.yaml)
             # wins over the HERMES_API_TIMEOUT env default if the user set it.
@@ -5741,6 +5790,17 @@ class AIAgent:
             the rest of the agent loop (validation, tool extraction, etc.)
             works unchanged.
             """
+            # Apply rate limiting before making the API call
+            if self._rl_registry is not None:
+                limiter = self._rl_registry.resolve(self.provider)
+                wait_time = limiter.acquire()
+                if wait_time > 0:
+                    logger.info(f"Rate limiter waited {wait_time:.2f}s for provider {self.provider} (RPM: {limiter.rpm})")
+                else:
+                    logger.debug(f"Rate limiter: no wait needed for provider {self.provider} (RPM: {limiter.rpm})")
+            else:
+                logger.warning("Rate limiter registry not initialized - skipping rate limiting")
+
             has_tool_use = False
 
             # Reset stale-stream timer for this attempt
@@ -11656,6 +11716,24 @@ class AIAgent:
                 last_reasoning = msg["reasoning"]
                 break
 
+        # Apply NOX validation and optimization if enabled
+        if NOX_AVAILABLE and should_apply_nox() and final_response:
+            try:
+                optimized_response, nox_metadata = apply_nox_validation(
+                    final_response,
+                    messages,
+                    config=None  # Will read from NOX status file
+                )
+                final_response = optimized_response
+                # Store NOX metadata for debugging (will be included in result)
+                nox_result_metadata = nox_metadata
+                logger.info(f"NOX validation applied: {nox_metadata.get('token_reduction', 0):.1f}% token reduction")
+            except Exception as e:
+                logger.error(f"NOX validation failed: {e}")
+                nox_result_metadata = {"nox_applied": False, "error": str(e)}
+        else:
+            nox_result_metadata = {"nox_applied": False}
+
         # Build result with interrupt info if applicable
         result = {
             "final_response": final_response,
@@ -11681,6 +11759,7 @@ class AIAgent:
             "estimated_cost_usd": self.session_estimated_cost_usd,
             "cost_status": self.session_cost_status,
             "cost_source": self.session_cost_source,
+            "nox_metadata": nox_result_metadata,  # NOX validation and optimization metadata
         }
         # If a /steer landed after the final assistant turn (no more tool
         # batches to drain into), hand it back to the caller so it can be
