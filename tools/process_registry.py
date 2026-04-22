@@ -458,13 +458,22 @@ class ProcessRegistry:
         quoted_temp_dir = shlex.quote(temp_dir)
         quoted_log_path = shlex.quote(log_path)
         quoted_pid_path = shlex.quote(pid_path)
-        quoted_exit_path = shlex.quote(exit_path)
-        bg_command = (
-            f"mkdir -p {quoted_temp_dir} && "
-            f"( nohup bash -lc {quoted_command} > {quoted_log_path} 2>&1; "
-            f"rc=$?; printf '%s\\n' \"$rc\" > {quoted_exit_path} ) & "
-            f"echo $! > {quoted_pid_path} && cat {quoted_pid_path}"
-        )
+        if _IS_WINDOWS:
+            # Windows: use cmd.exe with proper quoting
+            quoted_command = command.replace('"', '^"')  # Escape quotes for cmd
+            bg_command = (
+                f'mkdir {quoted_temp_dir} 2>nul && '
+                f'start /B cmd /c "{quoted_command} > {quoted_log_path} 2>&1" && '
+                f'echo %! > {quoted_pid_path} && type {quoted_pid_path}'
+            )
+        else:
+            quoted_command = shlex.quote(command)
+            bg_command = (
+                f"mkdir -p {quoted_temp_dir} && "
+                f"( nohup bash -lc {quoted_command} > {quoted_log_path} 2>&1; "
+                f"rc=$?; printf '%s\\n' \"$rc\" > {quoted_exit_path} ) & "
+                f"echo $! > {quoted_pid_path} && cat {quoted_pid_path}"
+            )
 
         try:
             result = env.execute(bg_command, timeout=timeout)
@@ -554,10 +563,12 @@ class ProcessRegistry:
                         self._check_watch_patterns(session, delta)
 
                 # Check if process is still running
-                check = env.execute(
-                    f"kill -0 \"$(cat {quoted_pid_path} 2>/dev/null)\" 2>/dev/null; echo $?",
-                    timeout=5,
-                )
+                if _IS_WINDOWS:
+                    # Windows: use tasklist to check if PID exists
+                    check_cmd = f'tasklist /FI "PID eq $(cat {quoted_pid_path} 2>nul)" 2>nul | findstr /I "PID" >nul && echo 0 || echo 1'
+                else:
+                    check_cmd = f"kill -0 \"$(cat {quoted_pid_path} 2>/dev/null)\" 2>/dev/null; echo $?"
+                check = env.execute(check_cmd, timeout=5)
                 check_output = check.get("output", "").strip()
                 if check_output and check_output.splitlines()[-1].strip() != "0":
                     # Process has exited -- get exit code captured by the wrapper shell.
