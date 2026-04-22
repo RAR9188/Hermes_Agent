@@ -1997,6 +1997,104 @@ def _setup_mattermost():
         save_env_value("MATTERMOST_HOME_CHANNEL", home_channel)
 
 
+def _setup_msteams():
+    """Configure Microsoft Teams bot credentials.
+
+    MS Teams supports two auth flows.  The simple one is a client secret
+    from Azure Portal → Certificates & secrets; federated auth uses a
+    certificate registered in Entra ID or Azure Managed Identity (which
+    only works on Azure compute — App Service, AKS, Container Apps).
+    """
+    print_header("Microsoft Teams")
+    existing = get_env_value("MSTEAMS_APP_ID")
+    if existing:
+        print_info("Microsoft Teams: already configured")
+        if not prompt_yes_no("Reconfigure Microsoft Teams?", False):
+            return
+
+    print_info("Setup outline (see the MS Teams page of the docs for screenshots):")
+    print_info("   1. Azure Portal → App registrations → New registration.")
+    print_info("      Copy the Application (client) ID and Directory (tenant) ID.")
+    print_info("   2. Either create a client secret (Certificates & secrets) OR")
+    print_info("      upload a certificate / set up Managed Identity.")
+    print_info("   3. https://dev.botframework.com/bots → Create a Bot and paste")
+    print_info("      the Application (client) ID from step 1.")
+    print_info("   4. Set the Bot messaging endpoint to")
+    print_info("      https://<public-host>:3978/api/messages  (ngrok/Cloudflare)")
+    print_info("   5. Upload a Teams manifest (same App ID) via Teams Admin Center.")
+    print()
+
+    app_id = prompt("Application (client) ID")
+    if not app_id:
+        return
+    save_env_value("MSTEAMS_APP_ID", app_id.strip())
+
+    tenant_id = prompt("Directory (tenant) ID (or 'common' for multi-tenant)")
+    if tenant_id:
+        save_env_value("MSTEAMS_TENANT_ID", tenant_id.strip())
+
+    auth_choice = prompt(
+        "Auth type — 'secret' (client secret) or 'federated' (certificate/MI) [secret]"
+    )
+    auth_type = (auth_choice or "secret").strip().lower()
+    if auth_type not in {"secret", "federated"}:
+        auth_type = "secret"
+    save_env_value("MSTEAMS_AUTH_TYPE", auth_type)
+
+    if auth_type == "secret":
+        secret = prompt("Client secret (Certificates & secrets → Value)", password=True)
+        if secret:
+            # Guard against accidental multi-line or whole-paste input —
+            # e.g. copying a block that includes 'Secret ID' + 'Secret Value'.
+            # Azure client secret Values are ~40 chars, always single-line,
+            # no whitespace.  Anything stretching past 72 chars or carrying
+            # whitespace is almost certainly the wrong thing; save only
+            # when it looks reasonable.
+            cleaned = secret.strip()
+            if any(ch.isspace() for ch in cleaned) or len(cleaned) > 72:
+                print_warning(
+                    "That value looks wrong — client secrets are ~40 chars "
+                    "with no whitespace.  Did you paste the Secret ID + "
+                    "Value together?  Skipping save — paste just the "
+                    "'Value' column from Azure Portal next time."
+                )
+            else:
+                save_env_value("MSTEAMS_APP_PASSWORD", cleaned)
+    else:
+        use_mi = prompt_yes_no(
+            "Use Azure Managed Identity (only works on Azure compute)?", False,
+        )
+        if use_mi:
+            save_env_value("MSTEAMS_USE_MANAGED_IDENTITY", "true")
+            mi_id = prompt("Managed Identity client ID (blank = system-assigned)")
+            if mi_id:
+                save_env_value("MSTEAMS_MANAGED_IDENTITY_CLIENT_ID", mi_id.strip())
+        else:
+            cert_path = prompt("Path to PEM file with private key + certificate")
+            if cert_path:
+                save_env_value("MSTEAMS_CERTIFICATE_PATH", cert_path.strip())
+            cert_thumb = prompt("Certificate thumbprint (SHA-1, registered in Entra ID)")
+            if cert_thumb:
+                save_env_value("MSTEAMS_CERTIFICATE_THUMBPRINT", cert_thumb.strip())
+
+    print()
+    print_info("🔒 Security: Restrict who can reach the bot")
+    print_info("   Use AAD Object IDs (Azure AD → Users → profile → Object ID).")
+    print()
+    allowed = prompt("Allowed AAD Object IDs (comma-separated, empty to skip)")
+    if allowed:
+        save_env_value("MSTEAMS_ALLOWED_USERS", allowed.replace(" ", ""))
+        print_success("Teams allowlist configured")
+    else:
+        print_info("⚠️  No allowlist — bot uses pairing flow for unknown senders.")
+
+    print()
+    print_info("📬 Home conversation: where Hermes delivers cron job results.")
+    home = prompt("Home conversation ID (optional)")
+    if home:
+        save_env_value("MSTEAMS_HOME_CHANNEL", home.strip())
+
+
 def _setup_whatsapp():
     """Configure WhatsApp bridge."""
     print_header("WhatsApp")
@@ -2192,6 +2290,7 @@ _GATEWAY_PLATFORMS = [
     ("SMS (Twilio)", "TWILIO_ACCOUNT_SID", _setup_sms),
     ("Matrix", "MATRIX_ACCESS_TOKEN", _setup_matrix),
     ("Mattermost", "MATTERMOST_TOKEN", _setup_mattermost),
+    ("Microsoft Teams", "MSTEAMS_APP_ID", _setup_msteams),
     ("WhatsApp", "WHATSAPP_ENABLED", _setup_whatsapp),
     ("DingTalk", "DINGTALK_CLIENT_ID", _setup_dingtalk),
     ("Feishu / Lark", "FEISHU_APP_ID", _setup_feishu),
@@ -3057,6 +3156,46 @@ def _resolve_hermes_chat_argv() -> Optional[list[str]]:
     return None
 
 
+def _print_container_restart_hint(*, gateway_configured: bool) -> None:
+    """Remind Docker / Podman users to restart the container.
+
+    Systemd / launchd integration in the wizard (``setup_gateway`` near
+    the "Restart the gateway to pick up changes?" prompt) can't reach
+    pid 1 of a container from inside it, so the main gateway process
+    keeps running with its original ``os.environ`` snapshot — meaning
+    the credentials the wizard just wrote to ``$HERMES_HOME/.env`` are
+    *not* picked up until the container restarts.  Surface a single
+    actionable line so the user isn't left wondering why their bot
+    silently refuses to respond.
+    """
+    try:
+        from hermes_constants import is_container
+    except Exception:
+        return
+    if not is_container():
+        return
+    if not gateway_configured:
+        return
+
+    # Best-effort container id for a copy-pasteable command.  Linux
+    # container runtimes expose the short id as the hostname; on the
+    # rare host where that isn't true, the user falls back to looking
+    # up the name manually.
+    import socket as _socket
+    container_hint = _socket.gethostname() or "<container>"
+
+    print()
+    print_info("🐳 Running inside a container — systemd/launchd don't apply.")
+    print_info(
+        "   The gateway process still has the old environment; restart the "
+        "container to pick up the new platform credentials:"
+    )
+    print()
+    print_info(f"     docker restart {container_hint}")
+    print_info(f"     # or:  podman restart {container_hint}")
+    print()
+
+
 def _offer_launch_chat():
     """Prompt the user to jump straight into chat after setup."""
     print()
@@ -3111,6 +3250,8 @@ def _run_first_time_quick_setup(config: dict, hermes_home, is_existing: bool):
     print()
 
     _print_setup_summary(config, hermes_home)
+
+    _print_container_restart_hint(gateway_configured=gateway_choice == 0)
 
     _offer_launch_chat()
 
