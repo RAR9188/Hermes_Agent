@@ -65,6 +65,10 @@ MAX_DEPTH = 1  # flat by default: parent (0) -> child (1); grandchild rejected u
 _MIN_SPAWN_DEPTH = 1
 _MAX_SPAWN_DEPTH_CAP = 3
 
+# Model names that are only meaningful on OpenRouter (meta-routing or
+# aggregator-specific). Used by _warn_model_provider_mismatch.
+_OPENROUTER_ONLY_MODELS: frozenset = frozenset({"auto"})
+
 
 def _normalize_role(r: Optional[str]) -> str:
     """Normalise a caller-provided role to 'leaf' or 'orchestrator'.
@@ -81,6 +85,105 @@ def _normalize_role(r: Optional[str]) -> str:
         return r_norm
     logger.warning("Unknown delegate_task role=%r, coercing to 'leaf'", r)
     return "leaf"
+
+
+def _warn_model_provider_mismatch(
+    task_model: Optional[str],
+    resolved_provider: Optional[str],
+    task_index: int,
+) -> None:
+    """Emit a warning when a per-task model is incompatible with the
+    resolved provider credentials.
+
+    Two cases are checked:
+
+    1. Provider-prefixed model string (e.g. 'x-ai/grok-4.1-fast') with a
+       non-matching resolved provider (e.g. 'anthropic'). The child will call
+       the wrong endpoint and receive an opaque invalid-model error.
+
+    2. OpenRouter-specific bare model names (e.g. 'auto', 'openrouter/auto')
+       used with a non-OpenRouter provider. 'auto' is OpenRouter's meta-routing
+       model and is meaningless on any other provider.
+
+    OpenRouter and other registered aggregator providers are excluded from
+    the prefix-mismatch check because they accept provider-prefixed model
+    strings as a feature.
+
+    Only warning-level — does not block execution.
+    """
+    if not task_model or not resolved_provider:
+        return
+
+    # --- Case 2: OpenRouter-specific bare model names ---
+    # 'auto' (and 'openrouter/auto') are only valid on OpenRouter.
+    # Normalize by stripping an 'openrouter/' prefix first.
+    bare_model = task_model.strip().lower()
+    if bare_model.startswith("openrouter/"):
+        bare_model = bare_model[len("openrouter/"):]
+    if bare_model in _OPENROUTER_ONLY_MODELS:
+        try:
+            from hermes_cli.model_normalize import _normalize_provider_alias
+            from hermes_cli.providers import is_aggregator
+            norm_resolved = _normalize_provider_alias(resolved_provider)
+            # Aggregators (openrouter, opencode, etc.) are all valid targets
+            # for OpenRouter-only models — skip silently.
+            if is_aggregator(norm_resolved) or norm_resolved == "":
+                return
+        except Exception:
+            # Alias resolution unavailable — fall back to raw string comparison.
+            # Unlike Case 1, a raw comparison is safe here: the only valid
+            # resolved provider for 'auto' is openrouter, always spelled the
+            # same way. Case 1 can't safely skip by raw comparison because
+            # provider aliases (xai vs x-ai, etc.) would produce false positives.
+            norm_resolved = (resolved_provider or "").strip().lower()
+            if norm_resolved in ("openrouter", ""):
+                return
+        logger.warning(
+            "delegate_task task[%d]: per-task model=%r is an OpenRouter-specific "
+            "model and is not valid on provider=%r. Use provider='openrouter' to "
+            "route through OpenRouter, or choose a model supported by %r.",
+            task_index, task_model, resolved_provider, resolved_provider,
+        )
+        return  # handled — don't fall through to prefix check
+
+    # --- Case 1: Provider-prefixed model strings ---
+    if "/" not in task_model:
+        return
+
+    model_prefix = task_model.split("/", 1)[0].strip().lower()
+    if not model_prefix:
+        return
+
+    try:
+        from hermes_cli.model_normalize import _normalize_provider_alias
+        norm_prefix = _normalize_provider_alias(model_prefix)
+        norm_resolved = _normalize_provider_alias(resolved_provider)
+    except Exception:
+        return  # normalisation unavailable — skip silently
+
+    # Aggregator providers (openrouter, opencode, vercel, etc.) accept
+    # provider-prefixed model strings as a feature — routing x-ai/... through
+    # openrouter is valid and intentional. Use the canonical registry check
+    # rather than a hardcoded list so new aggregators are covered automatically.
+    try:
+        from hermes_cli.providers import is_aggregator
+        if is_aggregator(norm_resolved):
+            return
+    except Exception:
+        # Fallback: openrouter is the most common aggregator
+        if norm_resolved in ("openrouter",):
+            return
+
+    if norm_prefix and norm_resolved and norm_prefix != norm_resolved:
+        logger.warning(
+            "delegate_task task[%d]: per-task model=%r has provider prefix %r "
+            "but credentials were resolved for provider=%r. The child agent will "
+            "call %r's endpoint with a foreign model name, which usually returns "
+            "an invalid-model error. To route tasks to different providers, set "
+            "provider='openrouter' at the top level and use provider-prefixed "
+            "model strings per task (e.g. 'anthropic/claude-haiku-4-5').",
+            task_index, task_model, model_prefix, resolved_provider, resolved_provider,
+        )
 
 
 def _get_max_concurrent_children() -> int:
@@ -1066,6 +1169,8 @@ def delegate_task(
     acp_command: Optional[str] = None,
     acp_args: Optional[List[str]] = None,
     role: Optional[str] = None,
+    model: Optional[str] = None,
+    provider: Optional[str] = None,
     parent_agent=None,
 ) -> str:
     """
@@ -1113,7 +1218,11 @@ def delegate_task(
     # used by CLI/gateway startup.  When unconfigured, returns None values so
     # children inherit from the parent.
     try:
-        creds = _resolve_delegation_credentials(cfg, parent_agent)
+        creds = _resolve_delegation_credentials(
+            cfg, parent_agent,
+            model_override=model,
+            provider_override=provider,
+        )
     except ValueError as exc:
         return tool_error(str(exc))
 
@@ -1166,9 +1275,18 @@ def delegate_task(
             # Per-task role beats top-level; normalise again so unknown
             # per-task values warn and degrade to leaf uniformly.
             effective_role = _normalize_role(t.get("role") or top_role)
+            task_model = t.get("model") or creds["model"]
+            # Warn early if a per-task model prefix is incompatible with the
+            # resolved provider (e.g. model='x-ai/...' but provider='anthropic').
+            if t.get("model"):
+                # creds["provider"] may be None when no provider is configured
+                # (child inherits from parent); mismatch check is skipped in
+                # that case — see _warn_model_provider_mismatch docstring.
+                _warn_model_provider_mismatch(t["model"], creds["provider"], i)
             child = _build_child_agent(
                 task_index=i, goal=t["goal"], context=t.get("context"),
-                toolsets=t.get("toolsets") or toolsets, model=creds["model"],
+                toolsets=t.get("toolsets") or toolsets,
+                model=task_model,
                 max_iterations=effective_max_iter, task_count=n_tasks, parent_agent=parent_agent,
                 override_provider=creds["provider"], override_base_url=creds["base_url"],
                 override_api_key=creds["api_key"],
@@ -1383,7 +1501,12 @@ def _resolve_child_credential_pool(effective_provider: Optional[str], parent_age
     return None
 
 
-def _resolve_delegation_credentials(cfg: dict, parent_agent) -> dict:
+def _resolve_delegation_credentials(
+    cfg: dict,
+    parent_agent,
+    model_override: Optional[str] = None,
+    provider_override: Optional[str] = None,
+) -> dict:
     """Resolve credentials for subagent delegation.
 
     If ``delegation.base_url`` is configured, subagents use that direct
@@ -1396,10 +1519,24 @@ def _resolve_delegation_credentials(cfg: dict, parent_agent) -> dict:
     If neither base_url nor provider is configured, returns None values so the
     child inherits everything from the parent agent.
 
+    Per-call overrides:
+    - model_override: if set, takes precedence over cfg["model"]. Routes this
+      specific delegation to a different model.
+    - provider_override: if set, takes precedence over cfg["provider"]. Routes
+      this specific delegation to a different provider (e.g. openrouter).
+
     Raises ValueError with a user-friendly message on credential failure.
     """
-    configured_model = str(cfg.get("model") or "").strip() or None
-    configured_provider = str(cfg.get("provider") or "").strip() or None
+    configured_model = (
+        (model_override and str(model_override).strip())
+        or str(cfg.get("model") or "").strip()
+        or None
+    )
+    configured_provider = (
+        (provider_override and str(provider_override).strip())
+        or str(cfg.get("provider") or "").strip()
+        or None
+    )
     configured_base_url = str(cfg.get("base_url") or "").strip() or None
     configured_api_key = str(cfg.get("api_key") or "").strip() or None
 
@@ -1536,7 +1673,13 @@ DELEGATE_TASK_SCHEMA = {
         "(default 2) and can be disabled globally via "
         "delegation.orchestrator_enabled=false.\n"
         "- Each subagent gets its own terminal session (separate working directory and state).\n"
-        "- Results are always returned as an array, one entry per task."
+        "- Results are always returned as an array, one entry per task.\n"
+        "\n"
+        "MODEL SELECTION: If the user has not explicitly specified a model or provider "
+        "for this delegation, load the 'subagent-model-routing' skill before filling "
+        "in the 'model' and 'provider' parameters. That skill contains the routing "
+        "decision matrix, tier tables, and known failure modes. Using the wrong model "
+        "silently degrades output quality or wastes cost with no error."
     ),
     "parameters": {
         "type": "object",
@@ -1595,6 +1738,14 @@ DELEGATE_TASK_SCHEMA = {
                             "enum": ["leaf", "orchestrator"],
                             "description": "Per-task role override. See top-level 'role' for semantics.",
                         },
+                        "model": {
+                            "type": "string",
+                            "description": (
+                                "Per-task model override (e.g. 'anthropic/claude-haiku-4-5'). "
+                                "Overrides the top-level model for this task only. "
+                                "See the 'subagent-model-routing' skill for selection guidance."
+                            ),
+                        },
                     },
                     "required": ["goal"],
                 },
@@ -1644,6 +1795,36 @@ DELEGATE_TASK_SCHEMA = {
                     "Only used when acp_command is set. Example: ['--acp', '--stdio', '--model', 'claude-opus-4-6']"
                 ),
             },
+            "model": {
+                "type": "string",
+                "description": (
+                    "Model for the subagent(s). Format: '<provider>/<model>' "
+                    "(e.g. 'anthropic/claude-haiku-4-5', 'x-ai/grok-4.1-fast', "
+                    "'openrouter/auto'). When omitted, subagents use "
+                    "delegation.model from config. Applies to all tasks in the "
+                    "batch unless a per-task model is set. "
+                    "Load the 'subagent-model-routing' skill to select the right "
+                    "model — task type, cost tier, and capability requirements all "
+                    "affect which model to use. Wrong model = silent quality "
+                    "degradation or wasted cost."
+                ),
+            },
+            "provider": {
+                "type": "string",
+                "description": (
+                    "Provider for the subagent(s) (e.g. 'openrouter', "
+                    "'anthropic'). Usually omitted — provider is inferred from "
+                    "the model prefix and parent config. Set explicitly when "
+                    "routing through a specific provider. "
+                    "IMPORTANT: provider is resolved once per call and shared "
+                    "across all tasks in the batch — you cannot mix native "
+                    "providers in one batch. For mixed-provider batches, use "
+                    "provider='openrouter' with provider-prefixed model strings "
+                    "per task (e.g. 'anthropic/claude-haiku-4-5' and "
+                    "'x-ai/grok-4.1-fast' in the same batch). "
+                    "See the 'subagent-model-routing' skill for routing rules."
+                ),
+            },
         },
         "required": [],
     },
@@ -1666,6 +1847,8 @@ registry.register(
         acp_command=args.get("acp_command"),
         acp_args=args.get("acp_args"),
         role=args.get("role"),
+        model=args.get("model"),
+        provider=args.get("provider"),
         parent_agent=kw.get("parent_agent")),
     check_fn=check_delegate_requirements,
     emoji="🔀",
