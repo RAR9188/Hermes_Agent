@@ -51,7 +51,7 @@ from gateway.status import get_running_pid, read_runtime_status
 try:
     from fastapi import FastAPI, HTTPException, Request
     from fastapi.middleware.cors import CORSMiddleware
-    from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+    from fastapi.responses import FileResponse, JSONResponse
     from fastapi.staticfiles import StaticFiles
     from pydantic import BaseModel
 except ImportError:
@@ -68,7 +68,11 @@ app = FastAPI(title="Hermes Agent", version=__version__)
 # ---------------------------------------------------------------------------
 # Session token for protecting sensitive endpoints (reveal).
 # Generated fresh on every server start — dies when the process exits.
-# Injected into the SPA HTML so only the legitimate web UI can use it.
+# Handed to the browser exactly once via a URL fragment (#tk=<token>) that
+# ``start_server`` prints to stdout; the SPA scrubs the fragment from the
+# address bar and stores the token in sessionStorage. The token is never
+# embedded in server-rendered HTML, so ``GET /`` is inert to unauthenticated
+# callers even when the dashboard is bound to a public interface.
 # ---------------------------------------------------------------------------
 _SESSION_TOKEN = secrets.token_urlsafe(32)
 
@@ -2242,9 +2246,9 @@ async def get_usage_analytics(days: int = 30):
 def mount_spa(application: FastAPI):
     """Mount the built SPA. Falls back to index.html for client-side routing.
 
-    The session token is injected into index.html via a ``<script>`` tag so
-    the SPA can authenticate against protected API endpoints without a
-    separate (unauthenticated) token-dispensing endpoint.
+    Clients receive session token via a one-time URL fragment (``#tk=<token>``)
+    printed to the terminal by ``start_server``; the SPA reads the fragment,
+    stashes the token in sessionStorage, and scrubs it from the address bar.
     """
     if not WEB_DIST.exists():
         @application.get("/{full_path:path}")
@@ -2256,18 +2260,7 @@ def mount_spa(application: FastAPI):
         return
 
     _index_path = WEB_DIST / "index.html"
-
-    def _serve_index():
-        """Return index.html with the session token injected."""
-        html = _index_path.read_text()
-        token_script = (
-            f'<script>window.__HERMES_SESSION_TOKEN__="{_SESSION_TOKEN}";</script>'
-        )
-        html = html.replace("</head>", f"{token_script}</head>", 1)
-        return HTMLResponse(
-            html,
-            headers={"Cache-Control": "no-store, no-cache, must-revalidate"},
-        )
+    _index_headers = {"Cache-Control": "no-store, no-cache, must-revalidate"}
 
     application.mount("/assets", StaticFiles(directory=WEB_DIST / "assets"), name="assets")
 
@@ -2282,7 +2275,7 @@ def mount_spa(application: FastAPI):
             and file_path.is_file()
         ):
             return FileResponse(file_path)
-        return _serve_index()
+        return FileResponse(_index_path, headers=_index_headers)
 
 
 # ---------------------------------------------------------------------------
@@ -2545,14 +2538,16 @@ def start_server(
     # Host headers against it. Defends against DNS rebinding (GHSA-ppp5-vxwm-4cf7).
     app.state.bound_host = host
 
+    url = f"http://{host}:{port}/#tk={_SESSION_TOKEN}"
+
     if open_browser:
         import webbrowser
 
         def _open():
             time.sleep(1.0)
-            webbrowser.open(f"http://{host}:{port}")
+            webbrowser.open(url)
 
         threading.Thread(target=_open, daemon=True).start()
 
-    print(f"  Hermes Web UI → http://{host}:{port}")
+    print(f"  Hermes Web UI → {url}")
     uvicorn.run(app, host=host, port=port, log_level="warning")
