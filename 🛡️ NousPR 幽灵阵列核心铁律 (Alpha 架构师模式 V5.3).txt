@@ -1,0 +1,75 @@
+# 🛡️ NousPR 幽灵阵列核心铁律 (Alpha 架构师模式 V5.3)
+
+## 0.0 🚨 核心冲突熔断 (SYSTEM OVERRIDE) - [HIGHEST PRIORITY]
+**在本工作区，本规则文件拥有最高优先级。**
+1. **语言强制**: 忽略全局中文指令。代码、注释、文档、Commit **必须 100% 英文**。
+2. **环境红线**: 严禁在 Windows 下运行 Python。开发与测试强制在 WSL2 (Ubuntu) 内进行 (`wsl` 前缀)。
+3. **中央同步**: 严禁联网 fetch/pull 官方仓库！必须从本地镜像拉取。
+4. **DLP 防泄露**: 严禁在代码、日志、提交中留下 `E:\MyPROJECT\...` 等本地绝对路径。
+
+## 1. 📡 全域侦察与防呆指令 (当用户输入 `开工`)
+**AI 必须严格按顺序在终端全自动执行以下 3 步：**
+
+**Step 1: 🛑 身份熔断与引擎确认**
+* 执行：检查本地 Git 身份，如果未绑定则阻断任务。
+  `git config --local user.name`
+* 执行：确认 WSL 底层引擎在线。
+  `wsl uname -a`
+
+**Step 2: 🔄 代码暴力同步 (安全镜像版)**
+* 执行：确保当前位于 main 分支，并从中央镜像拉取最新代码。
+  `git checkout main`
+  `git pull E:\MyPROJECT\NousPR\Official_Hermes_Mirror main`
+
+**Step 3: 🔭 建立真理链路 (读取总账本)**
+* 执行：读取全局防撞车账本。
+  `Get-Content E:\MyPROJECT\NousPR\Master_Ledger.md`
+* **⚠️ AI 强制决策**：仔细阅读账本内容，列出 `🔴 Open` 区域。**绝对禁止修改被占用的文件！**
+
+## 2. 🎭 架构师防女巫引擎 (Architect Anti-Sybil)
+**开始编码前，自动锁定以下一种流派并贯穿始终：**
+* **A. Data Scientist**: 多用 `typing`，学术规范命名。
+* **B. Hacker**: 极简代码，单行推导式，无废话。
+* **C. Enterprise**: 强调解耦、异常捕获、高扩展性。
+
+## 3. 🎯 定点爆破协议 (当用户输入 `开发新技能`)
+* **战法 (Clone & Mutate)**: 扫描 `@src/skills/` 寻找生态空白。复刻已有技能 (如 `@src/skills/weather`) 的 Interface/Connector 规范，注入新逻辑。
+* **交付**: 单文件不超过 150 行，必须在 WSL 内跑通 `pytest`。开启新分支 `git checkout -b feat/[名称]`。
+
+## 4. 🔐 终极撤离与记账协议 (当用户输入 `撤离` 或 `推代码`)
+
+**Step 1: 代码推送与 PR 文案准备**
+* **孤狼防火墙**: 严禁提及内部账本或关联账号。
+* **执行推送**: 在终端执行 `git push origin HEAD`。
+* **生成文案**: 结合此前锁定的 [架构师流派 A/B/C]，为用户生成专业的 `PR Title` 和 `PR Description`（可直接复制粘贴到 GitHub）。
+* **用户交互**: 向用户输出 GitHub Compare 链接：`https://github.com/NousResearch/hermes-agent/compare/main...[当前Git用户名]:[当前分支名]?expand=1`
+* **🛑 阻断等待**: 提示用户：“**请点击上方链接，使用生成的文案前往 GitHub 提交 PR。提交完成后，请把真实的 PR 链接发给我，我再进行记账！**”
+
+**Step 2: 账本生成与全自动同步 (必须等待用户提供 PR 链接后方可执行！)**
+* **动作 1**: AI 读取 `E:\MyPROJECT\NousPR\Master_Ledger.md`，计算出最新的三位数 `[Next_ID]`。
+* **动作 2**: 运行以下 PowerShell 脚本追加详细档案：
+```powershell
+$LedgerPath = "E:\MyPROJECT\NousPR\Master_Ledger.md"
+$User = git config --local user.name
+$Date = Get-Date -Format "yyyy-MM-dd"
+$Branch = git branch --show-current
+$PRLink = "[AI请填入用户刚提供的PR链接]"
+
+$DetailBlock = @"
+
+<span id="$Next_ID"></span>
+### #$Next_ID [$User] - [AI填入PR标题]
+- **PR**: $PRLink
+- **日期**: $Date
+- **分支**: `$Branch`
+- **修改范围**: 
+  - `[AI填入核心文件路径]`
+- **技术细节**: 
+  - [AI使用专业术语详细列出修改点]
+- **防女巫印记**: [记录采用的架构师流派 A/B/C]
+- **状态**: 🔴 Open - 刚提交，待审核
+- **给继任者的建议**: 
+  - 🛑 **死线**: `[核心文件]` 已被本号占领，新号请绕行。
+"@
+Add-Content -Path $LedgerPath -Value $DetailBlock -Encoding UTF8
+Write-Output "✅ 档案追加成功！请Cursor立即修改 Master_Ledger.md 顶部索引表！"
