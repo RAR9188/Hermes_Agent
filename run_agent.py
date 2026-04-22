@@ -1016,6 +1016,13 @@ class AIAgent:
         self._current_tool: str | None = None
         self._api_call_count: int = 0
 
+        # Tool call loop breaker — detects when the model repeatedly issues
+        # the *exact same* tool call (same name + same args) and forces a
+        # state change after N consecutive duplicates.  This prevents the
+        # agent from getting stuck in infinite tool-call loops.
+        self._tool_call_history: list[tuple[str, str]] = []  # (tool_name, args_hash)
+        self._tool_call_breach_threshold: int = 3  # consecutive identical calls before breaking
+
         # Rate limit tracking — updated from x-ratelimit-* response headers
         # after each API call.  Accessed by /usage slash command.
         self._rate_limit_state: Optional["RateLimitState"] = None
@@ -1419,6 +1426,17 @@ class AIAgent:
         self._memory_flush_min_turns = 6
         self._turns_since_memory = 0
         self._iters_since_skill = 0
+        # Circuit breaker: detect and break infinite tool-call loops.
+        # Tracks the last (tool_name, args_hash) pair.  When the same
+        # tool+args is called consecutively N times, we abort to force
+        # the LLM into a different strategy.
+        self._consecutive_tool_calls: list[tuple[str, str]] = []
+        self._circuit_breaker_threshold: int = 3
+        # Per-tool failure retry counter: tracks consecutive failures
+        # for a tool regardless of argument changes.  Prevents the LLM
+        # from retrying different variations of a failing tool call.
+        self._tool_failure_count: dict[str, int] = {}
+        self._tool_failure_threshold: int = 3
         if not skip_memory:
             try:
                 mem_config = _agent_cfg.get("memory", {})
@@ -2133,6 +2151,171 @@ class AIAgent:
             "api_key": getattr(self, "api_key", "") or "",
             "api_mode": getattr(self, "api_mode", "") or "",
         }
+
+    def _check_tool_failure(self, tool_name: str, result: str) -> str | None:
+        """Check if a tool result indicates failure and update retry counter.
+
+        Returns an error message if the retry threshold is reached, forcing the
+        LLM to change strategy. Returns None if the tool is still within limits.
+
+        A result is considered a **failure** if it contains:
+        - An "error" field (tool explicitly reported an error)
+        - A "BLOCKED" marker (tool-level circuit breaker triggered)
+        - "total_count": 0 with no matches (empty search result)
+
+        A result is considered a **success** if it has actual data, in which
+        case the retry counter is reset to 0.
+        """
+        import json
+        try:
+            data = json.loads(result)
+        except (json.JSONDecodeError, TypeError):
+            # Not JSON — treat as success (be conservative)
+            self._tool_failure_count[tool_name] = 0
+            return None
+
+        if not isinstance(data, dict):
+            self._tool_failure_count[tool_name] = 0
+            return None
+
+        # Check for failure conditions
+        if "error" in data:
+            is_failure = True
+        elif "BLOCKED" in str(data):
+            is_failure = True
+        elif data.get("total_count") == 0 and data.get("total_count") is not None:
+            # Empty result counts as failure for search-type tools
+            is_failure = True
+        elif data.get("total_count", 0) > 0:
+            # Has data — success, reset counter
+            self._tool_failure_count[tool_name] = 0
+            return None
+        else:
+            # Unknown format — treat as success (be conservative)
+            self._tool_failure_count[tool_name] = 0
+            return None
+
+        # Count this as a failure
+        self._tool_failure_count[tool_name] = self._tool_failure_count.get(tool_name, 0) + 1
+        if self._tool_failure_count[tool_name] >= self._tool_failure_threshold:
+            count = self._tool_failure_count[tool_name]
+            base_msg = (
+                f"[Tool retry threshold reached] Tool '{tool_name}' has failed "
+                f"{count} consecutive times (different arguments each time). "
+                f"STOP retrying with different parameters. "
+            )
+            
+            # Try to get a suggestion — compression model first, then built-in heuristics
+            suggestion = self._get_tool_suggestion(tool_name, result)
+            if suggestion:
+                base_msg += f"\n💡 Suggestion: {suggestion}"
+            
+            base_msg += " Analyze why it's failing and try a completely different approach."
+            
+            logger.warning(
+                "Tool retry threshold reached: %s (%d consecutive failures)",
+                tool_name, count,
+            )
+            return base_msg
+
+        return None
+    
+    def _get_tool_suggestion(self, tool_name: str, last_result: str) -> str | None:
+        """Generate a suggestion when a tool keeps failing.
+        
+        Strategy (in order):
+        1. Try compression model (if configured) — gives fresh perspective
+        2. Fall back to a simple generic prompt — works zero-config
+        
+        Returns a short suggestion string, or None if no suggestion available.
+        """
+        # 1. Try compression model first
+        suggestion = self._try_compression_model_suggestion(tool_name, last_result)
+        if suggestion:
+            return suggestion
+        
+        # 2. Simple generic fallback — no pattern matching needed
+        return "Repeatedly failing. Try a completely different approach instead of tweaking parameters."
+    
+    def _try_compression_model_suggestion(self, tool_name: str, last_result: str) -> str | None:
+        """Try to get a suggestion from the compression model."""
+        try:
+            from agent.auxiliary_client import call_llm
+            
+            result_preview = last_result[:300] if last_result else "(empty)"
+            prompt = (
+                f"A tool call keeps failing. Help identify the root cause.\n\n"
+                f"Tool: {tool_name}\n"
+                f"Last result: {result_preview}\n\n"
+                f"Give ONE short suggestion (max 20 words) on how to fix this. "
+                f"Be specific. Example: 'Use gh api instead of gh run view for log retrieval'."
+            )
+            
+            response = call_llm(
+                task="compression",
+                messages=[
+                    {"role": "system", "content": "You are a debugging assistant. Give concise, specific suggestions."},
+                    {"role": "user", "content": prompt},
+                ],
+                max_tokens=50,
+                temperature=0.3,
+                main_runtime=self._current_main_runtime(),
+            )
+            
+            suggestion = response.choices[0].message.content.strip()
+            if len(suggestion) > 100:
+                suggestion = suggestion[:97] + "..."
+            return suggestion
+        except Exception as e:
+            logger.debug("Compression model suggestion failed: %s", e)
+            return None
+    
+    def _get_consecutive_suggestion(self, tool_name: str) -> str | None:
+        """Get a suggestion when consecutive identical calls trigger the circuit breaker.
+        
+        Strategy (in order):
+        1. Try compression model (if configured)
+        2. Fall back to a simple generic prompt
+        """
+        # 1. Try compression model first
+        suggestion = self._try_compression_model_consecutive(tool_name)
+        if suggestion:
+            return suggestion
+        
+        # 2. Simple generic fallback
+        return "Called the exact same thing N times in a row. It's not working — stop and try something else."
+    
+    def _try_compression_model_consecutive(self, tool_name: str) -> str | None:
+        """Try to get a suggestion from the compression model for consecutive-call loop."""
+        try:
+            from agent.auxiliary_client import call_llm
+            
+            prompt = (
+                f"A tool call is stuck in a loop — same arguments repeated. "
+                f"Break the loop.\n\n"
+                f"Tool: {tool_name}\n\n"
+                f"Give ONE short suggestion (max 20 words) on what to try instead. "
+                f"Be specific. Example: 'Use gh api repos/.../actions/runs/{id}/logs instead of gh run view --log-failed'."
+            )
+            
+            response = call_llm(
+                task="compression",
+                messages=[
+                    {"role": "system", "content": "You are a debugging assistant. Give concise, specific suggestions."},
+                    {"role": "user", "content": prompt},
+                ],
+                max_tokens=50,
+                temperature=0.3,
+                main_runtime=self._current_main_runtime(),
+            )
+            
+            suggestion = response.choices[0].message.content.strip()
+            if len(suggestion) > 100:
+                suggestion = suggestion[:97] + "..."
+            return suggestion
+        except Exception as e:
+            logger.debug("Compression model suggestion failed: %s", e)
+            return None
 
     def _check_compression_model_feasibility(self) -> None:
         """Warn at session start if the auxiliary compression model's context
@@ -7473,24 +7656,76 @@ class AIAgent:
         if block_message is not None:
             return json.dumps({"error": block_message}, ensure_ascii=False)
 
+        # ── Circuit breaker: detect infinite tool-call loops ─────────────
+        # Build a stable hash of (tool_name, args) to detect identical
+        # consecutive calls.  When the same tool+args fires N times in a
+        # row, the LLM is likely stuck in a retry loop — abort and force
+        # it to try a different approach.
+        import hashlib as _hashlib
+        args_key = json.dumps(function_args, sort_keys=True, ensure_ascii=False)
+        call_sig = f"{function_name}:{_hashlib.md5(args_key.encode('utf-8')).hexdigest()[:16]}"
+        
+        # Always record the call (append new entry each time)
+        self._consecutive_tool_calls.append((function_name, call_sig))
+        
+        # Check if the last N entries are all the same
+        n = len(self._consecutive_tool_calls)
+        if n >= self._circuit_breaker_threshold:
+            # Check if the last N entries all have the same signature
+            recent_sigs = [s for _, s in self._consecutive_tool_calls[-self._circuit_breaker_threshold:]]
+            if len(set(recent_sigs)) == 1:
+                # All same — circuit breaker triggered!
+                streak = len(self._consecutive_tool_calls)
+                base_msg = (
+                    f"[Circuit breaker triggered] Tool '{function_name}' called "
+                    f"{streak} consecutive times with identical arguments. "
+                    f"This approach is not working. STOP retrying the same tool with the same parameters. "
+                )
+                
+                # Try to get a suggestion from the compression model
+                suggestion = self._get_consecutive_suggestion(function_name)
+                if suggestion:
+                    base_msg += f"\n💡 Compression model suggestion: {suggestion}"
+                
+                base_msg += (
+                    " Consider: (1) the tool may not be available in this environment, "
+                    "(2) there may be a permission issue, or (3) the command syntax is wrong. "
+                    "Try a completely different approach or investigate the root cause."
+                )
+                logger.warning("Circuit breaker triggered: %s (streak=%d)", function_name, streak)
+                # Reset streak so future calls can succeed
+                self._consecutive_tool_calls.clear()
+                return json.dumps({"error": msg}, ensure_ascii=False)
+
+       # ── Tool dispatch ───────────────────────────────────────────────
         if function_name == "todo":
             from tools.todo_tool import todo_tool as _todo_tool
-            return _todo_tool(
+            result = _todo_tool(
                 todos=function_args.get("todos"),
                 merge=function_args.get("merge", False),
                 store=self._todo_store,
             )
+            # Check failure retry counter
+            _cb_retry_msg = self._check_tool_failure(function_name, result)
+            if _cb_retry_msg is not None:
+                return json.dumps({"error": _cb_retry_msg}, ensure_ascii=False)
+            return result
         elif function_name == "session_search":
             if not self._session_db:
                 return json.dumps({"success": False, "error": "Session database not available."})
             from tools.session_search_tool import session_search as _session_search
-            return _session_search(
+            result = _session_search(
                 query=function_args.get("query", ""),
                 role_filter=function_args.get("role_filter"),
                 limit=function_args.get("limit", 3),
                 db=self._session_db,
                 current_session_id=self.session_id,
             )
+            # Check failure retry counter
+            _cb_retry_msg = self._check_tool_failure(function_name, result)
+            if _cb_retry_msg is not None:
+                return json.dumps({"error": _cb_retry_msg}, ensure_ascii=False)
+            return result
         elif function_name == "memory":
             target = function_args.get("target", "memory")
             from tools.memory_tool import memory_tool as _memory_tool
@@ -7499,7 +7734,7 @@ class AIAgent:
                 target=target,
                 content=function_args.get("content"),
                 old_text=function_args.get("old_text"),
-                store=self._memory_store,
+                store=self._todo_store,
             )
             # Bridge: notify external memory provider of built-in memory writes
             if self._memory_manager and function_args.get("action") in ("add", "replace"):
@@ -7511,26 +7746,50 @@ class AIAgent:
                     )
                 except Exception:
                     pass
+            # Check failure retry counter
+            _cb_retry_msg = self._check_tool_failure(function_name, result)
+            if _cb_retry_msg is not None:
+                return json.dumps({"error": _cb_retry_msg}, ensure_ascii=False)
             return result
         elif self._memory_manager and self._memory_manager.has_tool(function_name):
-            return self._memory_manager.handle_tool_call(function_name, function_args)
+            result = self._memory_manager.handle_tool_call(function_name, function_args)
+            # Check failure retry counter
+            _cb_retry_msg = self._check_tool_failure(function_name, result)
+            if _cb_retry_msg is not None:
+                return json.dumps({"error": _cb_retry_msg}, ensure_ascii=False)
+            return result
         elif function_name == "clarify":
             from tools.clarify_tool import clarify_tool as _clarify_tool
-            return _clarify_tool(
+            result = _clarify_tool(
                 question=function_args.get("question", ""),
                 choices=function_args.get("choices"),
                 callback=self.clarify_callback,
             )
+            # Check failure retry counter
+            _cb_retry_msg = self._check_tool_failure(function_name, result)
+            if _cb_retry_msg is not None:
+                return json.dumps({"error": _cb_retry_msg}, ensure_ascii=False)
+            return result
         elif function_name == "delegate_task":
-            return self._dispatch_delegate_task(function_args)
+            result = self._dispatch_delegate_task(function_args)
+            # Check failure retry counter
+            _cb_retry_msg = self._check_tool_failure(function_name, result)
+            if _cb_retry_msg is not None:
+                return json.dumps({"error": _cb_retry_msg}, ensure_ascii=False)
+            return result
         else:
-            return handle_function_call(
+            result = handle_function_call(
                 function_name, function_args, effective_task_id,
                 tool_call_id=tool_call_id,
                 session_id=self.session_id or "",
                 enabled_tools=list(self.valid_tool_names) if self.valid_tool_names else None,
                 skip_pre_tool_call_hook=True,
             )
+            # Check failure retry counter
+            _cb_retry_msg = self._check_tool_failure(function_name, result)
+            if _cb_retry_msg is not None:
+                return json.dumps({"error": _cb_retry_msg}, ensure_ascii=False)
+            return result
 
     @staticmethod
     def _wrap_verbose(label: str, text: str, indent: str = "     ") -> str:
@@ -7971,12 +8230,46 @@ class AIAgent:
                 except Exception:
                     pass  # never block tool execution
 
+            # ── Circuit breaker: detect infinite tool-call loops ──────────
+            # Same logic as in _invoke_tool() — the sequential path has its
+            # own inline dispatch and must also be protected.
+            _cb_bypass = False
+            if _block_msg is None:
+                import hashlib as _hashlib
+                _cb_args_key = json.dumps(function_args, sort_keys=True, ensure_ascii=False)
+                _cb_call_sig = f"{function_name}:{_hashlib.md5(_cb_args_key.encode('utf-8')).hexdigest()[:16]}"
+                
+                # Always record the call
+                self._consecutive_tool_calls.append((function_name, _cb_call_sig))
+                
+                # Check if the last N entries are all the same
+                _cb_n = len(self._consecutive_tool_calls)
+                if _cb_n >= self._circuit_breaker_threshold:
+                    _cb_recent_sigs = [s for _, s in self._consecutive_tool_calls[-self._circuit_breaker_threshold:]]
+                    # All same — circuit breaker triggered!
+                    if len(set(_cb_recent_sigs)) == 1:
+                        _cb_streak = len(self._consecutive_tool_calls)
+                        function_result = json.dumps({
+                            "error": (
+                                f"[Circuit breaker triggered] Tool '{function_name}' called "
+                                f"{_cb_streak} consecutive times with identical arguments. "
+                                f"Please try a different approach."
+                            )
+                        }, ensure_ascii=False)
+                        logger.warning("Circuit breaker triggered (sequential): %s (streak=%d)", function_name, _cb_streak)
+                        self._consecutive_tool_calls.clear()
+                        tool_duration = 0.0
+                        _cb_bypass = True
+
             tool_start_time = time.time()
 
-            if _block_msg is not None:
-                # Tool blocked by plugin policy — return error without executing.
-                function_result = json.dumps({"error": _block_msg}, ensure_ascii=False)
-                tool_duration = 0.0
+            if _block_msg is not None or _cb_bypass:
+                # Tool blocked by plugin policy or circuit breaker — return
+                # error without executing.  (_cb_bypass: function_result was
+                # already set in the circuit breaker block above.)
+                if _block_msg is not None:
+                    function_result = json.dumps({"error": _block_msg}, ensure_ascii=False)
+                    tool_duration = 0.0
             elif function_name == "todo":
                 from tools.todo_tool import todo_tool as _todo_tool
                 function_result = _todo_tool(
@@ -7987,6 +8280,10 @@ class AIAgent:
                 tool_duration = time.time() - tool_start_time
                 if self._should_emit_quiet_tool_messages():
                     self._vprint(f"  {_get_cute_tool_message_impl('todo', function_args, tool_duration, result=function_result)}")
+                # Check failure retry counter
+                _cb_retry_msg = self._check_tool_failure(function_name, function_result)
+                if _cb_retry_msg is not None:
+                    function_result = json.dumps({"error": _cb_retry_msg}, ensure_ascii=False)
             elif function_name == "session_search":
                 if not self._session_db:
                     function_result = json.dumps({"success": False, "error": "Session database not available."})
@@ -8002,6 +8299,10 @@ class AIAgent:
                 tool_duration = time.time() - tool_start_time
                 if self._should_emit_quiet_tool_messages():
                     self._vprint(f"  {_get_cute_tool_message_impl('session_search', function_args, tool_duration, result=function_result)}")
+                # Check failure retry counter
+                _cb_retry_msg = self._check_tool_failure(function_name, function_result)
+                if _cb_retry_msg is not None:
+                    function_result = json.dumps({"error": _cb_retry_msg}, ensure_ascii=False)
             elif function_name == "memory":
                 target = function_args.get("target", "memory")
                 from tools.memory_tool import memory_tool as _memory_tool
@@ -8025,6 +8326,10 @@ class AIAgent:
                 tool_duration = time.time() - tool_start_time
                 if self._should_emit_quiet_tool_messages():
                     self._vprint(f"  {_get_cute_tool_message_impl('memory', function_args, tool_duration, result=function_result)}")
+                # Check failure retry counter
+                _cb_retry_msg = self._check_tool_failure(function_name, function_result)
+                if _cb_retry_msg is not None:
+                    function_result = json.dumps({"error": _cb_retry_msg}, ensure_ascii=False)
             elif function_name == "clarify":
                 from tools.clarify_tool import clarify_tool as _clarify_tool
                 function_result = _clarify_tool(
@@ -8035,6 +8340,10 @@ class AIAgent:
                 tool_duration = time.time() - tool_start_time
                 if self._should_emit_quiet_tool_messages():
                     self._vprint(f"  {_get_cute_tool_message_impl('clarify', function_args, tool_duration, result=function_result)}")
+                # Check failure retry counter
+                _cb_retry_msg = self._check_tool_failure(function_name, function_result)
+                if _cb_retry_msg is not None:
+                    function_result = json.dumps({"error": _cb_retry_msg}, ensure_ascii=False)
             elif function_name == "delegate_task":
                 tasks_arg = function_args.get("tasks")
                 if tasks_arg and isinstance(tasks_arg, list):
@@ -8060,6 +8369,10 @@ class AIAgent:
                         spinner.stop(cute_msg)
                     elif self._should_emit_quiet_tool_messages():
                         self._vprint(f"  {cute_msg}")
+                    # Check failure retry counter (inside finally so it always runs)
+                    _cb_retry_msg = self._check_tool_failure(function_name, function_result)
+                    if _cb_retry_msg is not None:
+                        function_result = json.dumps({"error": _cb_retry_msg}, ensure_ascii=False)
             elif self._context_engine_tool_names and function_name in self._context_engine_tool_names:
                 # Context engine tools (lcm_grep, lcm_describe, lcm_expand, etc.)
                 spinner = None
@@ -8083,6 +8396,10 @@ class AIAgent:
                         spinner.stop(cute_msg)
                     elif self._should_emit_quiet_tool_messages():
                         self._vprint(f"  {cute_msg}")
+                    # Check failure retry counter
+                    _cb_retry_msg = self._check_tool_failure(function_name, function_result)
+                    if _cb_retry_msg is not None:
+                        function_result = json.dumps({"error": _cb_retry_msg}, ensure_ascii=False)
             elif self._memory_manager and self._memory_manager.has_tool(function_name):
                 # Memory provider tools (hindsight_retain, honcho_search, etc.)
                 # These are not in the tool registry — route through MemoryManager.
@@ -8107,6 +8424,10 @@ class AIAgent:
                         spinner.stop(cute_msg)
                     elif self._should_emit_quiet_tool_messages():
                         self._vprint(f"  {cute_msg}")
+                    # Check failure retry counter
+                    _cb_retry_msg = self._check_tool_failure(function_name, function_result)
+                    if _cb_retry_msg is not None:
+                        function_result = json.dumps({"error": _cb_retry_msg}, ensure_ascii=False)
             elif self.quiet_mode:
                 spinner = None
                 if self._should_emit_quiet_tool_messages() and self._should_start_quiet_spinner():
@@ -8135,6 +8456,10 @@ class AIAgent:
                         spinner.stop(cute_msg)
                     elif self._should_emit_quiet_tool_messages():
                         self._vprint(f"  {cute_msg}")
+                    # Check failure retry counter
+                    _cb_retry_msg = self._check_tool_failure(function_name, function_result)
+                    if _cb_retry_msg is not None:
+                        function_result = json.dumps({"error": _cb_retry_msg}, ensure_ascii=False)
             else:
                 try:
                     function_result = handle_function_call(
@@ -8148,6 +8473,10 @@ class AIAgent:
                     function_result = f"Error executing tool '{function_name}': {tool_error}"
                     logger.error("handle_function_call raised for %s: %s", function_name, tool_error, exc_info=True)
                 tool_duration = time.time() - tool_start_time
+                # Check failure retry counter (generic tool path)
+                _cb_retry_msg = self._check_tool_failure(function_name, function_result)
+                if _cb_retry_msg is not None:
+                    function_result = json.dumps({"error": _cb_retry_msg}, ensure_ascii=False)
 
             result_preview = function_result if self.verbose_logging else (
                 function_result[:200] if len(function_result) > 200 else function_result

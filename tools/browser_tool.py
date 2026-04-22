@@ -65,7 +65,11 @@ import time
 import requests
 from typing import Dict, Any, Optional, List
 from pathlib import Path
-from agent.auxiliary_client import call_llm
+try:
+    from agent.auxiliary_client import call_llm
+except (ImportError, ModuleNotFoundError):
+    call_llm = None  # noqa: E731 — fail-open if auxiliary_client unavailable
+
 from hermes_constants import get_hermes_home
 
 try:
@@ -88,7 +92,7 @@ from tools.tool_backend_helpers import normalize_browser_cloud_provider
 # camofox REST API instead of the agent-browser CLI.
 try:
     from tools.browser_camofox import is_camofox_mode as _is_camofox_mode
-except ImportError:
+except (ImportError, ModuleNotFoundError):
     _is_camofox_mode = lambda: False  # noqa: E731
 
 logger = logging.getLogger(__name__)
