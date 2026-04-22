@@ -492,3 +492,26 @@ def test_offer_launch_chat_manual_fallback_when_unresolvable(monkeypatch, capsys
 
     captured = capsys.readouterr()
     assert "Run 'hermes chat' manually" in captured.out
+
+
+def test_gateway_setup_functions_have_no_required_args():
+    """All _setup_* functions in _GATEWAY_PLATFORMS must be callable with no arguments.
+
+    This prevents mismatches like _setup_zulip(config: dict) being called as setup_func().
+    """
+    import inspect
+    from hermes_cli.setup import _GATEWAY_PLATFORMS
+
+    for name, env_var, setup_func in _GATEWAY_PLATFORMS:
+        sig = inspect.signature(setup_func)
+        params = list(sig.parameters.values())
+        # All params must have defaults (be optional) so func can be called with 0 args
+        for param in params:
+            if param.default is inspect.Parameter.empty and param.kind in (
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                inspect.Parameter.POSITIONAL_ONLY,
+            ):
+                raise AssertionError(
+                    f"{setup_func.__name__}() has required positional arg '{param.name}' "
+                    f"but is called with no args in setup_gateway(). Add a default or update the call site."
+                )

@@ -12,10 +12,12 @@ from gateway.config import Platform
 from tools.send_message_tool import (
     _derive_forum_thread_name,
     _parse_target_ref,
+    _parse_zulip_target_ref,
     _send_discord,
     _send_matrix_via_adapter,
     _send_telegram,
     _send_to_platform,
+    _send_zulip,
     send_message_tool,
 )
 
@@ -1550,3 +1552,88 @@ class TestForumProbeCache:
         assert result2["success"] is True
         # Only one session opened (thread creation) — no probe session this time
         # (verified by not raising from our side_effect exhaustion)
+
+
+# ---------------------------------------------------------------------------
+# Zulip target parsing
+# ---------------------------------------------------------------------------
+
+
+class TestParseZulipTargetRef:
+    """_parse_zulip_target_ref correctly extracts stream/topic and DM targets."""
+
+    def test_stream_only(self):
+        chat_id, thread_id, is_explicit = _parse_zulip_target_ref("general")
+        assert chat_id == "general"
+        assert thread_id is None
+        assert is_explicit is True
+
+    def test_stream_with_topic(self):
+        chat_id, thread_id, is_explicit = _parse_zulip_target_ref("general:hello")
+        assert chat_id == "general"
+        assert thread_id == "hello"
+        assert is_explicit is True
+
+    def test_dm_email(self):
+        chat_id, thread_id, is_explicit = _parse_zulip_target_ref("user@example.com")
+        assert chat_id == "user@example.com"
+        assert thread_id is None
+        assert is_explicit is True
+
+    def test_empty_returns_false(self):
+        chat_id, thread_id, is_explicit = _parse_zulip_target_ref("")
+        assert chat_id is None
+        assert is_explicit is False
+
+
+class TestSendMessageToolZulip:
+    """Zulip send_message tool integration."""
+
+    def test_zulip_target_resolves_via_platform_map(self):
+        from gateway.config import PlatformConfig
+        config = SimpleNamespace(
+            platforms={
+                Platform.ZULIP: PlatformConfig(enabled=True),
+            },
+            get_home_channel=lambda _platform: None,
+        )
+        with patch("gateway.config.load_gateway_config", return_value=config), \
+             patch("tools.interrupt.is_interrupted", return_value=False), \
+             patch("model_tools._run_async", side_effect=lambda c: asyncio.run(c)), \
+             patch("tools.send_message_tool._send_zulip", new=AsyncMock(return_value={"success": True})) as send_mock, \
+             patch("gateway.mirror.mirror_to_session", return_value=True):
+            result = json.loads(
+                send_message_tool(
+                    {
+                        "action": "send",
+                        "target": "zulip:general:topic",
+                        "message": "hello",
+                    }
+                )
+            )
+        assert result["success"] is True
+        send_mock.assert_awaited_once()
+        call = send_mock.await_args
+        assert call.args[1] == "general"
+        assert call.kwargs["thread_id"] == "topic"
+
+
+class TestSendToPlatformZulip:
+    """_send_to_platform routes Zulip correctly."""
+
+    def test_zulip_routes_via_adapter(self):
+        send_mock = AsyncMock(return_value={"success": True, "message_id": "1"})
+        with patch("tools.send_message_tool._send_zulip", send_mock):
+            result = asyncio.run(
+                _send_to_platform(
+                    Platform.ZULIP,
+                    SimpleNamespace(enabled=True, token="tok", extra={"site_url": "https://zulip.example.com"}),
+                    "general",
+                    "hello zulip",
+                    thread_id="topic",
+                )
+            )
+        assert result["success"] is True
+        send_mock.assert_awaited_once()
+        _, call_kwargs = send_mock.await_args
+        assert call_kwargs["thread_id"] == "topic"

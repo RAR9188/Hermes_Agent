@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, patch, MagicMock
 
 import pytest
 
-from cron.scheduler import _resolve_origin, _resolve_delivery_target, _deliver_result, _send_media_via_adapter, run_job, SILENT_MARKER, _build_job_prompt
+from cron.scheduler import _resolve_origin, _resolve_delivery_target, _resolve_delivery_targets, _deliver_result, _send_media_via_adapter, run_job, SILENT_MARKER, _build_job_prompt
 from tools.env_passthrough import clear_env_passthrough
 from tools.credential_files import clear_credential_files
 
@@ -262,6 +262,58 @@ class TestResolveDeliveryTarget:
             "chat_id": "1001234567890",
             "thread_id": None,
         }
+
+    def test_explicit_zulip_stream_target_preserves_topic_in_chat_id(self):
+        """Zulip chat IDs use colons (stream_id:topic). The topic must stay in chat_id, not be split into thread_id."""
+        job = {
+            "deliver": "zulip:123:General",
+        }
+        assert _resolve_delivery_target(job) == {
+            "platform": "zulip",
+            "chat_id": "123:General",
+            "thread_id": None,
+        }
+
+    def test_explicit_zulip_stream_target_with_spaces_in_topic(self):
+        """Topics can contain spaces — the entire rest after 'zulip:' is the chat_id."""
+        job = {
+            "deliver": "zulip:456:Cron Notifications",
+        }
+        assert _resolve_delivery_target(job) == {
+            "platform": "zulip",
+            "chat_id": "456:Cron Notifications",
+            "thread_id": None,
+        }
+
+    def test_explicit_zulip_dm_target(self):
+        """DM targets use the 'dm:' prefix within the chat_id."""
+        job = {
+            "deliver": "zulip:dm:user@example.com",
+        }
+        assert _resolve_delivery_target(job) == {
+            "platform": "zulip",
+            "chat_id": "dm:user@example.com",
+            "thread_id": None,
+        }
+
+    def test_explicit_zulip_group_dm_target(self):
+        """Group DM targets use the 'group_dm:' prefix within the chat_id."""
+        job = {
+            "deliver": "zulip:group_dm:user1@example.com,user2@example.com",
+        }
+        assert _resolve_delivery_target(job) == {
+            "platform": "zulip",
+            "chat_id": "group_dm:user1@example.com,user2@example.com",
+            "thread_id": None,
+        }
+
+    def test_split_delivery_targets_keeps_group_dm_commas_intact(self):
+        """group_dm targets contain commas that must NOT be split as separate targets."""
+        job = {"deliver": "zulip:group_dm:a@b.com,c@d.com,telegram:123456"}
+        targets = _resolve_delivery_targets(job)
+        assert len(targets) == 2
+        assert targets[0] == {"platform": "zulip", "chat_id": "group_dm:a@b.com,c@d.com", "thread_id": None}
+        assert targets[1] == {"platform": "telegram", "chat_id": "123456", "thread_id": None}
 
 
 class TestDeliverResultWrapping:

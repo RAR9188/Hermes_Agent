@@ -2159,6 +2159,53 @@ def _setup_qqbot():
     _gateway_setup_qqbot()
 
 
+def _setup_zulip():
+    """Configure Zulip bot credentials and home channel."""
+    print_header("Zulip")
+    existing = get_env_value("ZULIP_BOT_EMAIL")
+    if existing:
+        print_info("Zulip: already configured")
+        if not prompt_yes_no("Reconfigure Zulip?", False):
+            return
+
+    print_info("Works with Zulip Cloud or any self-hosted Zulip server.")
+    print_info("   1. Go to your Zulip organization → Settings → Bots → Add a new bot")
+    print_info("   2. Choose 'Generic bot', note the email and API key")
+    print_info("   3. Copy the site URL (e.g. https://zulip.example.com)")
+    print()
+    site_url = prompt("Zulip site URL (e.g. https://zulip.example.com)")
+    if site_url:
+        save_env_value("ZULIP_SITE_URL", site_url.rstrip("/"))
+    bot_email = prompt("Zulip bot email")
+    if bot_email:
+        save_env_value("ZULIP_BOT_EMAIL", bot_email)
+    api_key = prompt("Zulip API key", password=True)
+    if api_key:
+        save_env_value("ZULIP_API_KEY", api_key)
+    print_success("Zulip credentials saved")
+
+    print()
+    print_info("🔒 Security: Restrict who can use your bot")
+    print_info("   Zulip users are identified by their email address")
+    print()
+    allowed_users = prompt("Allowed user emails (comma-separated, leave empty for open access)")
+    if allowed_users:
+        save_env_value("ZULIP_ALLOWED_USERS", allowed_users.replace(" ", ""))
+        print_success("Zulip allowlist configured")
+    else:
+        print_info("⚠️  No allowlist set - anyone who can message the bot can use it!")
+
+    print()
+    print_info("📬 Home Channel: Zulip stream name for cron job delivery and notifications.")
+    print_info("   You can also set this later by typing /set-home in Zulip.")
+    home_channel = prompt("Home stream name (leave empty to set later with /set-home)")
+    if home_channel:
+        save_env_value("ZULIP_HOME_CHANNEL", home_channel)
+    home_topic = prompt("Home topic name (optional, leave empty for default)")
+    if home_topic:
+        save_env_value("ZULIP_HOME_TOPIC", home_topic)
+
+
 def _setup_webhooks():
     """Configure webhook integration."""
     print_header("Webhooks")
@@ -2223,6 +2270,7 @@ _GATEWAY_PLATFORMS = [
     ("Weixin (WeChat)", "WEIXIN_ACCOUNT_ID", _setup_weixin),
     ("BlueBubbles (iMessage)", "BLUEBUBBLES_SERVER_URL", _setup_bluebubbles),
     ("QQ Bot", "QQ_APP_ID", _setup_qqbot),
+    ("Zulip", "ZULIP_BOT_EMAIL", _setup_zulip),
     ("Webhooks (GitHub, GitLab, etc.)", "WEBHOOK_ENABLED", _setup_webhooks),
 ]
 
@@ -2275,6 +2323,7 @@ def setup_gateway(config: dict):
         or get_env_value("WEIXIN_ACCOUNT_ID")
         or get_env_value("BLUEBUBBLES_SERVER_URL")
         or get_env_value("QQ_APP_ID")
+        or get_env_value("ZULIP_BOT_EMAIL")
         or get_env_value("WEBHOOK_ENABLED")
     )
     if any_messaging:
@@ -2300,6 +2349,8 @@ def setup_gateway(config: dict):
             get_env_value("QQBOT_HOME_CHANNEL") or get_env_value("QQ_HOME_CHANNEL")
         ):
             missing_home.append("QQBot")
+        if get_env_value("ZULIP_BOT_EMAIL") and not get_env_value("ZULIP_HOME_CHANNEL"):
+            missing_home.append("Zulip")
 
         if missing_home:
             print()

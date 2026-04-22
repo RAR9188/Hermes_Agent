@@ -511,3 +511,26 @@ class TestFormBodyRedaction:
         text = "first=1\nsecond=2"
         # Should pass through (still subject to other redactors)
         assert "first=1" in redact_sensitive_text(text)
+
+
+class TestHttpsBasicAuthRedaction:
+    """Redaction of credentials embedded in HTTP(S) URLs.
+
+    Services like Zulip use HTTP basic auth with email:api_key.  If an
+    error message or log line includes the full URL, the password portion
+    must be masked while the username remains visible for debuggability.
+    """
+
+    def test_https_url_with_credentials_redacts_password(self):
+        text = "ConnectionError: https://bot:superSecretApiKey123@zulip.example.com/api/v1/events"
+        result = redact_sensitive_text(text)
+        assert "superSecretApiKey123" not in result
+        assert "***@" in result
+        # Username is preserved for debuggability
+        assert "bot:" in result
+
+    def test_http_url_with_credentials_redacts_password(self):
+        text = "Failed: http://user:myPassword@internal-api.local/endpoint"
+        result = redact_sensitive_text(text)
+        assert "myPassword" not in result
+        assert "user:***@" in result
