@@ -32,7 +32,6 @@ import logging
 import os
 import random
 import re
-import tempfile
 import time
 import traceback
 import uuid
@@ -451,33 +450,87 @@ def _parse_file_content(file_path: str, file_name: str) -> Optional[str]:
     return None
 
 
-async def _download_file_to_temp(
-    url: str, file_name: str, *, timeout: float = 60.0,
-) -> Optional[str]:
-    """Download *url* into a temp file preserving the original extension.
+# Persistent inbound-media storage.  Files live here so agent tools
+# (vision_analyze / transcribe_audio / read_file …) can reopen them after
+# ``_on_message`` returns.  Cleanup on adapter connect ages out files
+# older than 24 h so the directory doesn't grow unboundedly.
 
-    Returns the local path on success, None on failure.
+def _inbound_media_dir() -> str:
+    base = os.environ.get("HERMES_HOME") or os.path.expanduser("~/.hermes")
+    path = os.path.join(base, "inbound_media")
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
+def _cleanup_inbound_media(older_than_seconds: int = 24 * 3600) -> int:
+    """Delete inbox files older than the cutoff.  Returns the count removed."""
+    removed = 0
+    try:
+        dir_path = _inbound_media_dir()
+        now = time.time()
+        for name in os.listdir(dir_path):
+            full = os.path.join(dir_path, name)
+            try:
+                if os.path.isfile(full) and (now - os.path.getmtime(full)) > older_than_seconds:
+                    os.unlink(full)
+                    removed += 1
+            except OSError:
+                continue
+    except Exception:
+        logger.debug("inbound media cleanup failed", exc_info=True)
+    return removed
+
+
+async def _download_file_to_inbox(
+    url: str, file_name: str, *, msg_id: str = "", timeout: float = 60.0,
+) -> Optional[str]:
+    """Download *url* into the persistent inbox; agent tools can reopen it.
+
+    ``msg_id`` is hashed into the output filename so concurrent messages
+    don't clobber each other.
     """
     if not HTTPX_AVAILABLE:
         return None
     try:
         ext = os.path.splitext(file_name)[1] or ""
-        # Sanitise base name for temp file prefix
-        base = re.sub(r'[^\w.-]', '_', os.path.splitext(file_name)[0])[:80]
+        base = re.sub(r'[^\w.-]', '_', os.path.splitext(file_name)[0])[:80] or "file"
+        slug = re.sub(r'[^\w]', '', msg_id)[:16] if msg_id else uuid.uuid4().hex[:12]
+        out_path = os.path.join(_inbound_media_dir(), f"{slug}_{base}{ext}")
         async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
             resp = await client.get(url)
             resp.raise_for_status()
-        # Write to a temp file that persists until explicitly deleted
-        fd, tmp_path = tempfile.mkstemp(suffix=ext, prefix=f"dt_{base}_")
-        try:
-            os.write(fd, resp.content)
-        finally:
-            os.close(fd)
-        logger.debug("Downloaded file %s (%d bytes) -> %s", file_name, len(resp.content), tmp_path)
-        return tmp_path
+        with open(out_path, "wb") as fh:
+            fh.write(resp.content)
+        logger.info(
+            "Downloaded inbound media %s (%d bytes) -> %s",
+            file_name, len(resp.content), out_path,
+        )
+        return out_path
     except Exception as exc:
-        logger.warning("Failed to download file %s: %s", file_name, exc)
+        logger.warning("Failed to download inbound media %s: %s", file_name, exc)
         return None
+
+
+# Extension → MIME type used when we hand a local inbound file off to the
+# agent via ``event.media_urls`` / ``media_types``.
+_EXT_TO_MIME = {
+    ".mp3": "audio/mpeg", ".m4a": "audio/mp4", ".wav": "audio/wav",
+    ".ogg": "audio/ogg", ".amr": "audio/amr", ".aac": "audio/aac",
+    ".mp4": "video/mp4", ".mov": "video/quicktime", ".webm": "video/webm",
+    ".avi": "video/x-msvideo", ".mkv": "video/x-matroska",
+    ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+    ".gif": "image/gif", ".webp": "image/webp", ".svg": "image/svg+xml",
+    ".pdf": "application/pdf", ".md": "text/markdown", ".txt": "text/plain",
+    ".csv": "text/csv", ".json": "application/json",
+    ".zip": "application/zip", ".tar": "application/x-tar", ".gz": "application/gzip",
+    ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+}
+
+
+def _mime_for_file(file_name: str) -> str:
+    ext = os.path.splitext(file_name)[1].lower()
+    return _EXT_TO_MIME.get(ext, "application/octet-stream")
 
 
 async def _dingtalk_fetch_access_token(
@@ -1084,6 +1137,16 @@ class DingTalkAdapter(BasePlatformAdapter):
 
     async def connect(self) -> bool:
         """Connect to DingTalk via Stream Mode."""
+        # Age out stale inbound-media downloads so the directory doesn't grow
+        # unboundedly.  Safe every connect — O(files), threshold (24 h) is
+        # well above any reasonable agent session.
+        removed = _cleanup_inbound_media()
+        if removed:
+            logger.info(
+                "[%s] Cleaned up %d stale inbound-media file(s)",
+                self.name, removed,
+            )
+
         if not DINGTALK_STREAM_AVAILABLE:
             logger.warning(
                 "[%s] dingtalk-stream not installed. Run: pip install 'dingtalk-stream>=0.20'",
@@ -1647,13 +1710,26 @@ class DingTalkAdapter(BasePlatformAdapter):
         # Mirrors dingtalk-openclaw-connector core/message-handler.ts:1226-1328.
         # ------------------------------------------------------------------
         try:
-            file_parts = await self._extract_and_parse_file_attachments(message)
+            file_parts, file_attachments = await self._extract_and_parse_file_attachments(message)
             if file_parts:
                 file_text = "\n\n".join(file_parts)
                 text = f"{text}\n\n{file_text}" if text else file_text
                 logger.info(
                     "[%s] Injected %d file content block(s) into message text",
                     self.name, len(file_parts),
+                )
+            # Expose each downloaded media file to the agent as a ``file://``
+            # URI so tools (transcribe_audio / vision_analyze / read_file …)
+            # can open them.  ``_extract_media`` + ``_download_images_to_local``
+            # already populated ``media_urls`` for image/richText items; this
+            # appends the audio/video/file items we just downloaded.
+            for local_path, mime in file_attachments:
+                media_urls.append(f"file://{local_path}")
+                media_types.append(mime)
+            if file_attachments:
+                logger.info(
+                    "[%s] Attached %d local file(s) to event media_urls",
+                    self.name, len(file_attachments),
                 )
         except Exception:
             logger.warning(
@@ -2013,7 +2089,8 @@ class DingTalkAdapter(BasePlatformAdapter):
                         )
                         continue
 
-                # Download to temp file
+                # Download to persistent inbox (kept for agent tool re-access
+                # long after _on_message returns).
                 ext = ".png"  # safe default for images
                 # Try to detect from URL path (before query params)
                 url_path = download_url.split("?")[0]
@@ -2022,8 +2099,9 @@ class DingTalkAdapter(BasePlatformAdapter):
                         ext = img_ext
                         break
 
-                local_path = await _download_file_to_temp(
-                    download_url, f"image{ext}", timeout=30.0,
+                msg_id = getattr(message, "message_id", "") or ""
+                local_path = await _download_file_to_inbox(
+                    download_url, f"image{ext}", msg_id=msg_id, timeout=30.0,
                 )
                 if local_path:
                     result[i] = local_path
@@ -2045,32 +2123,39 @@ class DingTalkAdapter(BasePlatformAdapter):
 
     async def _extract_and_parse_file_attachments(
         self, message: "ChatbotMessage",
-    ) -> List[str]:
-        """Download and parse ALL rich-media attachments from the message.
-
-        Mirrors dingtalk-openclaw-connector core/message-handler.ts:350-598
-        (extractMessageContent) and L1226-1328 (file download + parse).
+    ) -> Tuple[List[str], List[Tuple[str, str]]]:
+        """Download rich-media attachments and describe them for the agent.
 
         Handles:
-          * msgtype='file'  → download + parse text-type files
-          * msgtype='audio' → extract recognition text + note file info
-          * msgtype='video' → note file info
-          * richText items   → download + parse files embedded in rich text
+          * msgtype='file'  → download to inbox + parse if small text
+          * msgtype='audio' → download + surface DingTalk STT recognition
+          * msgtype='video' → download
+          * richText items   → download each (non-picture) item
 
-        CRITICAL: The dingtalk-stream SDK's ChatbotMessage.from_dict() only
-        handles 'text', 'picture', 'richText'.  For 'file', 'audio', 'video'
-        the raw ``content`` dict lives in ``message.extensions['content']``.
+        DingTalk's SDK only parses ``text``/``picture``/``richText``; the raw
+        ``content`` dict for ``file``/``audio``/``video`` lives in
+        ``message.extensions['content']``.
 
-        Returns a list of formatted content strings (one per media item).
+        Returns ``(parts, attachments)``:
+          * ``parts`` — text blocks injected into the user message so the
+            LLM knows what was sent and where to find it.
+          * ``attachments`` — ``[(local_path, mime_type), ...]`` the caller
+            merges into ``event.media_urls`` / ``media_types`` so tools
+            (``transcribe_audio``, ``vision_analyze``, ``read_file`` …) can
+            open the file directly.
+
+        Files live in ``~/.hermes/inbound_media/``; the cleanup sweep on
+        adapter connect ages out anything older than 24 h.
         """
         parts: List[str] = []
-        # (download_code_or_url, file_name, extra_text)
-        file_items: List[Tuple[str, str, str]] = []
+        attachments: List[Tuple[str, str]] = []
+        # (download_code_or_url, file_name, extra_text_hint)
+        items: List[Tuple[str, str, str]] = []
 
         msg_type_str = getattr(message, "message_type", "") or ""
         extensions = getattr(message, "extensions", {}) or {}
+        msg_id = getattr(message, "message_id", "") or ""
 
-        # Helper: safely parse extensions['content'] dict
         raw_content: Optional[Dict[str, Any]] = None
         if msg_type_str in ("file", "audio", "video"):
             _raw = extensions.get("content", None)
@@ -2082,146 +2167,146 @@ class DingTalkAdapter(BasePlatformAdapter):
             if isinstance(_raw, dict):
                 raw_content = _raw
 
-        # ---- 1. file message ----
+        # 1) file msgtype
         if msg_type_str == "file" and raw_content:
-            dl_code = raw_content.get("downloadCode", "")
-            fname = raw_content.get("fileName", "")
-            if dl_code and fname:
-                file_items.append((dl_code, fname, ""))
-                logger.info(
-                    "[%s] Found file attachment: %s", self.name, fname,
-                )
+            dl = raw_content.get("downloadCode", "")
+            fn = raw_content.get("fileName", "")
+            if dl and fn:
+                items.append((dl, fn, ""))
+                logger.info("[%s] Found file attachment: %s", self.name, fn)
 
-        # ---- 2. audio message (extract recognition text) ----
+        # 2) audio msgtype — carry DingTalk's STT text as the extra hint
         if msg_type_str == "audio" and raw_content:
-            dl_code = raw_content.get("downloadCode", "")
-            fname = raw_content.get("fileName", "") or "audio.amr"
-            recognition = (
+            dl = raw_content.get("downloadCode", "")
+            fn = raw_content.get("fileName", "") or "audio.amr"
+            recog = (
                 raw_content.get("recognition")
                 or raw_content.get("recognition_text")
                 or ""
             )
-            # Always inject recognition text as the primary content
-            if recognition:
+            if dl:
+                items.append((dl, fn, recog))
+            elif recog:
                 parts.append(
-                    f"\U0001f3a4 **\u97f3\u9891**: {fname}\n"
-                    f"\U0001f4dd \u8bed\u97f3\u8bc6\u522b\u7ed3\u679c:\n{recognition}"
+                    f"🎤 **音频**: {fn}\n"
+                    f"📝 语音识别结果:\n{recog}"
                 )
-                logger.info(
-                    "[%s] Audio recognition: %d chars", self.name, len(recognition),
-                )
-            elif dl_code:
-                parts.append(
-                    f"\U0001f3a4 **\u97f3\u9891**: {fname}\n"
-                    f"\u2139\ufe0f \u8bed\u97f3\u6d88\u606f\uff0c\u672a\u83b7\u53d6\u5230\u8bc6\u522b\u6587\u672c"
-                )
-            # Audio files are not text-parseable, skip download+parse.
 
-        # ---- 3. video message ----
+        # 3) video msgtype
         if msg_type_str == "video" and raw_content:
-            dl_code = raw_content.get("downloadCode", "")
-            fname = raw_content.get("fileName", "") or "video.mp4"
-            if dl_code:
-                parts.append(
-                    f"\U0001f3ac **\u89c6\u9891**: {fname}\n"
-                    f"\u2139\ufe0f \u89c6\u9891\u6587\u4ef6\u5df2\u63a5\u6536"
-                )
-            # Video files are not text-parseable, skip download+parse.
+            dl = raw_content.get("downloadCode", "")
+            fn = raw_content.get("fileName", "") or "video.mp4"
+            if dl:
+                items.append((dl, fn, ""))
 
-        # ---- 4. Rich text items that are files (non-picture) ----
+        # 4) richText non-picture items (pictures handled upstream by
+        #    ``_resolve_media_codes`` + ``_extract_media`` +
+        #    ``_download_images_to_local``).
         rich_text = getattr(message, "rich_text_content", None)
         if rich_text:
             rich_list = getattr(rich_text, "rich_text_list", []) or []
             for item in rich_list:
                 if not isinstance(item, dict):
                     continue
-                dl_code = (
-                    item.get("downloadCode")
-                    or item.get("download_code")
-                    or ""
+                dl = item.get("downloadCode") or item.get("download_code") or ""
+                fn = item.get("fileName") or item.get("file_name") or ""
+                itype = item.get("type", "")
+                if dl and fn and itype not in ("picture",):
+                    items.append((dl, fn, ""))
+
+        # 5) Future-proofing: SDK typed ``file_content`` attribute
+        if msg_type_str == "file" and not items:
+            fc = getattr(message, "file_content", None)
+            if fc:
+                dl = getattr(fc, "download_code", None) or ""
+                fn = getattr(fc, "file_name", None) or ""
+                if dl and fn:
+                    items.append((dl, fn, ""))
+
+        if not items:
+            return parts, attachments
+
+        # Download every collected item into the persistent inbox and
+        # describe it for the LLM.
+        token = await self._get_access_token()
+        robot_code = getattr(message, "robot_code", None) or self._client_id
+
+        for dl_code, fname, extra in items:
+            download_url = dl_code
+            if not dl_code.startswith("http"):
+                download_url = await self._resolve_single_download_url(
+                    dl_code, robot_code, token,
                 )
-                fname = item.get("fileName") or item.get("file_name") or ""
-                item_type = item.get("type", "")
-                if dl_code and fname and item_type not in ("picture",):
-                    file_items.append((dl_code, fname, ""))
+            if not download_url:
+                parts.append(f"⚠️ 文件获取失败: {fname}")
+                continue
 
-        # ---- 5. Fallback: try typed attributes (future SDK) ----
-        if msg_type_str == "file" and not file_items:
-            file_content = getattr(message, "file_content", None)
-            if file_content:
-                dl_code = getattr(file_content, "download_code", None) or ""
-                fname = getattr(file_content, "file_name", None) or ""
-                if dl_code and fname:
-                    file_items.append((dl_code, fname, ""))
+            local_path = await _download_file_to_inbox(
+                download_url, fname, msg_id=msg_id,
+            )
+            if not local_path:
+                parts.append(f"⚠️ 文件下载失败: {fname}")
+                continue
 
-        if not file_items and not parts:
-            return parts
+            mime = _mime_for_file(fname)
+            attachments.append((local_path, mime))
 
-        # ---- Download + parse text-type files ----
-        if file_items:
-            token = await self._get_access_token()
-            robot_code = getattr(message, "robot_code", None) or self._client_id
+            ext = os.path.splitext(fname)[1].lower()
+            label = _file_type_label(ext)
 
-            for dl_code, fname, extra in file_items:
-                ext = os.path.splitext(fname)[1].lower()
-                label = _file_type_label(ext)
+            # Audio: STT hint + local path so the agent can re-transcribe.
+            if extra:
+                parts.append(
+                    f"🎤 **{label}**: {fname}\n"
+                    f"📝 语音识别结果:\n{extra}\n"
+                    f"📁 本地路径: {local_path}"
+                )
+                continue
 
-                if ext not in _PARSEABLE_FILE_EXTS:
-                    # Binary file (video/audio/zip/etc.) — just acknowledge.
-                    parts.append(
-                        f"\U0001f4ce **{label}**: {fname}\n"
-                        f"\u2139\ufe0f \u6587\u4ef6\u5df2\u63a5\u6536\uff0c\u4f46\u4e0d\u652f\u6301\u81ea\u52a8\u89e3\u6790"
-                    )
-                    continue
-
-                # Resolve downloadCode -> downloadUrl
-                download_url = dl_code
-                if not dl_code.startswith("http"):
-                    download_url = await self._resolve_single_download_url(
-                        dl_code, robot_code, token,
-                    )
-                if not download_url:
-                    parts.append(f"\u26a0\ufe0f \u6587\u4ef6\u83b7\u53d6\u5931\u8d25: {fname}")
-                    continue
-
-                # Download to temp
-                tmp_path = await _download_file_to_temp(download_url, fname)
-                if not tmp_path:
-                    parts.append(f"\u26a0\ufe0f \u6587\u4ef6\u4e0b\u8f7d\u5931\u8d25: {fname}")
-                    continue
-
+            # Text-parseable: inline if small, preview-only if large.
+            if ext in _PARSEABLE_FILE_EXTS:
                 try:
                     content = await asyncio.to_thread(
-                        _parse_file_content, tmp_path, fname,
+                        _parse_file_content, local_path, fname,
                     )
-                    if content:
-                        preview = (
-                            content[:200] + "..."
-                            if len(content) > 200
-                            else content
-                        )
+                except Exception:
+                    content = None
+                    logger.warning(
+                        "[%s] parse_file_content raised for %s",
+                        self.name, fname, exc_info=True,
+                    )
+
+                if content:
+                    size = len(content)
+                    logger.info(
+                        "[%s] Parsed file %s: %d chars", self.name, fname, size,
+                    )
+                    if size <= 8000:
                         parts.append(
-                            f"\U0001f4c4 **{label}**: {fname}\n"
-                            f"\u2705 \u5df2\u89e3\u6790\u6587\u4ef6\u5185\u5bb9\uff08{len(content)} \u5b57\u7b26\uff09\n"
-                            f"\U0001f4dd \u5185\u5bb9\u9884\u89c8:\n```\n{preview}\n```\n\n"
-                            f"\U0001f4cb \u5b8c\u6574\u5185\u5bb9:\n{content}"
-                        )
-                        logger.info(
-                            "[%s] Parsed file %s: %d chars",
-                            self.name, fname, len(content),
+                            f"📄 **{label}**: {fname}（{size} 字符）\n"
+                            f"📁 本地路径: {local_path}\n"
+                            f"📋 内容:\n{content}"
                         )
                     else:
+                        preview = content[:2000]
                         parts.append(
-                            f"\U0001f4c4 **{label}**: {fname}\n"
-                            f"\u26a0\ufe0f \u6587\u4ef6\u89e3\u6790\u5931\u8d25\uff0c\u5185\u5bb9\u4e3a\u7a7a"
+                            f"📄 **{label}**: {fname}（{size} 字符，已截断）\n"
+                            f"📁 本地路径: {local_path}\n"
+                            f"📋 前 2000 字预览:\n```\n{preview}\n```\n"
+                            f"（完整内容请用 read_file 工具读取本地路径）"
                         )
-                finally:
-                    try:
-                        os.unlink(tmp_path)
-                    except OSError:
-                        pass
+                    continue
+                # parse failed — fall through to path-only
 
-        return parts
+            # Non-parseable / parse-failed: surface local path with tool hints.
+            parts.append(
+                f"📎 **{label}**: {fname}\n"
+                f"📁 本地路径: {local_path}\n"
+                f"（可用相应工具读取："
+                f"transcribe_audio / vision_analyze / read_file）"
+            )
+
+        return parts, attachments
 
     async def _resolve_single_download_url(
         self, code: str, robot_code: str, token: Optional[str],
