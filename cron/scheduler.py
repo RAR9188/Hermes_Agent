@@ -46,7 +46,7 @@ _KNOWN_DELIVERY_PLATFORMS = frozenset({
     "telegram", "discord", "slack", "whatsapp", "signal",
     "matrix", "mattermost", "homeassistant", "dingtalk", "feishu",
     "wecom", "wecom_callback", "weixin", "sms", "email", "webhook", "bluebubbles",
-    "qqbot",
+    "qqbot", "zulip",
 })
 
 # Platforms that support a configured cron/notification home target, mapped to
@@ -66,6 +66,7 @@ _HOME_TARGET_ENV_VARS = {
     "weixin": "WEIXIN_HOME_CHANNEL",
     "bluebubbles": "BLUEBUBBLES_HOME_CHANNEL",
     "qqbot": "QQBOT_HOME_CHANNEL",
+    "zulip": "ZULIP_HOME_CHANNEL",
 }
 
 # Legacy env var names kept for back-compat.  Each entry is the current
@@ -152,13 +153,19 @@ def _resolve_single_delivery_target(job: dict, deliver_value: str) -> Optional[d
         platform_name, rest = deliver_value.split(":", 1)
         platform_key = platform_name.lower()
 
-        from tools.send_message_tool import _parse_target_ref
-
-        parsed_chat_id, parsed_thread_id, is_explicit = _parse_target_ref(platform_key, rest)
-        if is_explicit:
-            chat_id, thread_id = parsed_chat_id, parsed_thread_id
-        else:
+        # Zulip uses stream:topic and dm:email formats — keep the full rest
+        # as chat_id so stream:topic isn't split into chat_id+thread_id.
+        if platform_key == "zulip":
             chat_id, thread_id = rest, None
+            is_explicit = True
+        else:
+            from tools.send_message_tool import _parse_target_ref
+
+            parsed_chat_id, parsed_thread_id, is_explicit = _parse_target_ref(platform_key, rest)
+            if is_explicit:
+                chat_id, thread_id = parsed_chat_id, parsed_thread_id
+            else:
+                chat_id, thread_id = rest, None
 
         # Resolve human-friendly labels like "Alice (dm)" to real IDs.
         try:
@@ -200,12 +207,47 @@ def _resolve_single_delivery_target(job: dict, deliver_value: str) -> Optional[d
     }
 
 
+def _split_delivery_targets(deliver: str) -> list[str]:
+    if "group_dm:" not in deliver:
+        return [p.strip() for p in deliver.split(",") if p.strip()]
+    parts = []
+    current = []
+    for segment in deliver.split(","):
+        segment = segment.strip()
+        if segment.startswith("zulip:group_dm:"):
+            if current:
+                parts.append(",".join(current))
+            current = [segment]
+        elif current and current[0].startswith("zulip:group_dm:"):
+            # If this segment looks like a new platform target (has ':' and the prefix
+            # before ':' is a known platform), finish the current group_dm first.
+            if ":" in segment:
+                prefix = segment.split(":", 1)[0]
+                if prefix in _KNOWN_DELIVERY_PLATFORMS:
+                    parts.append(",".join(current))
+                    current = []
+                    parts.append(segment)
+                else:
+                    current.append(segment)
+            else:
+                current.append(segment)
+        else:
+            if current:
+                parts.append(",".join(current))
+                current = []
+            if segment:
+                parts.append(segment)
+    if current:
+        parts.append(",".join(current))
+    return [p for p in parts if p]
+
+
 def _resolve_delivery_targets(job: dict) -> List[dict]:
     """Resolve all concrete auto-delivery targets for a cron job (supports comma-separated deliver)."""
     deliver = job.get("deliver", "local")
     if deliver == "local":
         return []
-    parts = [p.strip() for p in str(deliver).split(",") if p.strip()]
+    parts = _split_delivery_targets(str(deliver))
     seen = set()
     targets = []
     for part in parts:
@@ -306,6 +348,7 @@ def _deliver_result(job: dict, content: str, adapters=None, loop=None) -> Option
         "sms": Platform.SMS,
         "bluebubbles": Platform.BLUEBUBBLES,
         "qqbot": Platform.QQBOT,
+        "zulip": Platform.ZULIP,
     }
 
     # Optionally wrap the content with a header/footer so the user knows this

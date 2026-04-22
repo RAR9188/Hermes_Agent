@@ -18,6 +18,16 @@ from agent.redact import redact_sensitive_text
 
 logger = logging.getLogger(__name__)
 
+# Zulip target patterns:
+#   dm:email@example.com           → DM
+#   group_dm:email1,email2         → group DM
+#   stream_id:topic                → stream (numeric ID before colon)
+#   email@example.com              → implicit DM (fallback)
+_ZULIP_DM_RE = re.compile(r"^dm:([^@]+@[^@]+)$", re.IGNORECASE)
+_ZULIP_GROUP_DM_RE = re.compile(
+    r"^group_dm:([^@]+@[^@]+(?:,[^@]+@[^@]+)*)$", re.IGNORECASE
+)
+_ZULIP_STREAM_RE = re.compile(r"^(\d+):(.+)$")
 _TELEGRAM_TOPIC_TARGET_RE = re.compile(r"^\s*(-?\d+)(?::(\d+))?\s*$")
 _FEISHU_TARGET_RE = re.compile(r"^\s*((?:oc|ou|on|chat|open)_[-A-Za-z0-9]+)(?::([-A-Za-z0-9_]+))?\s*$")
 _WEIXIN_TARGET_RE = re.compile(r"^\s*((?:wxid|gh|v\d+|wm|wb)_[A-Za-z0-9_-]+|[A-Za-z0-9._-]+@chatroom|filehelper)\s*$")
@@ -120,7 +130,7 @@ SEND_MESSAGE_SCHEMA = {
             },
             "target": {
                 "type": "string",
-                "description": "Delivery target. Format: 'platform' (uses home channel), 'platform:#channel-name', 'platform:chat_id', or 'platform:chat_id:thread_id' for Telegram topics and Discord threads. Examples: 'telegram', 'telegram:-1001234567890:17585', 'discord:999888777:555444333', 'discord:#bot-home', 'slack:#engineering', 'signal:+155****4567', 'matrix:!roomid:server.org', 'matrix:@user:server.org'"
+                "description": "Delivery target. Format: 'platform' (uses home channel), 'platform:#channel-name', 'platform:chat_id', or 'platform:chat_id:thread_id' for Telegram topics and Discord threads. Examples: 'telegram', 'telegram:-1001234567890:17585', 'discord:999888777:555444333', 'discord:#bot-home', 'slack:#engineering', 'signal:+155****4567', 'matrix:!roomid:server.org', 'matrix:@user:server.org', 'zulip:stream-name', 'zulip:stream-name:topic-name'"
             },
             "message": {
                 "type": "string",
@@ -215,6 +225,7 @@ def _handle_send(args):
         "weixin": Platform.WEIXIN,
         "email": Platform.EMAIL,
         "sms": Platform.SMS,
+        "zulip": Platform.ZULIP,
     }
     platform = platform_map.get(platform_name)
     if not platform:
@@ -333,7 +344,42 @@ def _parse_target_ref(platform_name: str, target_ref: str):
     # Matrix room IDs (start with !) and user IDs (start with @) are explicit
     if platform_name == "matrix" and (target_ref.startswith("!") or target_ref.startswith("@")):
         return target_ref, None, True
+    # Zulip stream names and stream:topic are explicit
+    if platform_name == "zulip":
+        return _parse_zulip_target_ref(target_ref)
     return None, None, False
+
+
+def _parse_zulip_target_ref(target_ref: str):
+    """Parse a Zulip target into chat_id (stream) and thread_id (topic).
+
+    Formats:
+      - stream-name            → chat_id=stream-name, thread_id=None
+      - stream-name:topic-name → chat_id=stream-name, thread_id=topic-name
+      - dm:email@example.com   → chat_id=dm:email, thread_id=None
+      - group_dm:a@b.com,c@d   → chat_id=group_dm:..., thread_id=None
+      - user@example.com       → chat_id=user@example.com, thread_id=None (DM)
+    """
+    target_ref = target_ref.strip()
+    if not target_ref:
+        return None, None, False
+    # Explicit DM
+    m = _ZULIP_DM_RE.fullmatch(target_ref)
+    if m:
+        return f"dm:{m.group(1)}", None, True
+    # Explicit group DM
+    m = _ZULIP_GROUP_DM_RE.fullmatch(target_ref)
+    if m:
+        return f"group_dm:{m.group(1)}", None, True
+    # Email DM (no prefix) — bare email address
+    if "@" in target_ref and ":" not in target_ref:
+        return target_ref, None, True
+    # Stream or stream:topic
+    if ":" in target_ref:
+        parts = target_ref.split(":", 1)
+        return parts[0], parts[1], True
+    # Plain stream name
+    return target_ref, None, True
 
 
 def _describe_media_for_mirror(media_files):
@@ -427,6 +473,13 @@ async def _send_to_platform(platform, pconfig, chat_id, message, thread_id=None,
     except ImportError:
         _feishu_available = False
 
+    # Zulip adapter import is optional (requires zulip package)
+    try:
+        from gateway.platforms.zulip import ZulipAdapter, MAX_MESSAGE_LENGTH as ZULIP_MAX_MESSAGE_LENGTH
+        _zulip_available = True
+    except ImportError:
+        _zulip_available = False
+
     media_files = media_files or []
 
     if platform == Platform.SLACK and message:
@@ -444,6 +497,8 @@ async def _send_to_platform(platform, pconfig, chat_id, message, thread_id=None,
     }
     if _feishu_available:
         _MAX_LENGTHS[Platform.FEISHU] = FeishuAdapter.MAX_MESSAGE_LENGTH
+    if _zulip_available:
+        _MAX_LENGTHS[Platform.ZULIP] = ZULIP_MAX_MESSAGE_LENGTH
 
     # Smart-chunk the message to fit within platform limits.
     # For short messages or platforms without a known limit this is a no-op.
@@ -528,11 +583,28 @@ async def _send_to_platform(platform, pconfig, chat_id, message, thread_id=None,
             last_result = result
         return last_result
 
+    # --- Zulip: native adapter helper ---
+    if platform == Platform.ZULIP:
+        last_result = None
+        for i, chunk in enumerate(chunks):
+            is_last = (i == len(chunks) - 1)
+            result = await _send_zulip(
+                pconfig,
+                chat_id,
+                chunk,
+                thread_id=thread_id,
+                media_files=media_files if is_last else [],
+            )
+            if isinstance(result, dict) and result.get("error"):
+                return result
+            last_result = result
+        return last_result
+
     # --- Non-media platforms ---
     if media_files and not message.strip():
         return {
             "error": (
-                f"send_message MEDIA delivery is currently only supported for telegram, discord, matrix, weixin, and signal; "
+                f"send_message MEDIA delivery is currently only supported for telegram, discord, matrix, weixin, signal, and zulip; "
                 f"target {platform.value} had only media attachments"
             )
         }
@@ -540,7 +612,7 @@ async def _send_to_platform(platform, pconfig, chat_id, message, thread_id=None,
     if media_files:
         warning = (
             f"MEDIA attachments were omitted for {platform.value}; "
-            "native send_message media delivery is currently only supported for telegram, discord, matrix, weixin, and signal"
+            "native send_message media delivery is currently only supported for telegram, discord, matrix, weixin, signal, and zulip"
         )
 
     last_result = None
@@ -571,6 +643,8 @@ async def _send_to_platform(platform, pconfig, chat_id, message, thread_id=None,
             result = await _send_bluebubbles(pconfig.extra, chat_id, chunk)
         elif platform == Platform.QQBOT:
             result = await _send_qqbot(pconfig, chat_id, chunk)
+        elif platform == Platform.ZULIP:
+            result = await _send_zulip(pconfig, chat_id, chunk, thread_id=thread_id)
         else:
             result = {"error": f"Direct sending not yet implemented for {platform.value}"}
 
@@ -1508,6 +1582,32 @@ async def _send_qqbot(pconfig, chat_id, message):
                 return _error(f"QQBot send failed: {resp.status_code} {resp.text}")
     except Exception as e:
         return _error(f"QQBot send failed: {e}")
+
+
+async def _send_zulip(pconfig, chat_id, message, thread_id=None, media_files=None):
+    """Send via Zulip using the native adapter helper."""
+    try:
+        from gateway.platforms.zulip import ZulipAdapter, check_zulip_requirements
+        if not check_zulip_requirements():
+            return {"error": "Zulip requirements not met. Need zulip package + ZULIP_BOT_EMAIL/ZULIP_SITE_URL/ZULIP_API_KEY."}
+    except ImportError:
+        return {"error": "Zulip adapter not available. Run: pip install zulip"}
+
+    try:
+        adapter = ZulipAdapter(pconfig)
+        connected = await adapter.connect()
+        if not connected:
+            return _error(f"Zulip: failed to connect - {adapter.fatal_error_message or 'unknown error'}")
+        try:
+            metadata = {"thread_id": thread_id} if thread_id else None
+            result = await adapter.send(chat_id, message, metadata=metadata)
+            if not result.success:
+                return _error(f"Zulip send failed: {result.error}")
+            return {"success": True, "platform": "zulip", "chat_id": chat_id, "message_id": result.message_id}
+        finally:
+            await adapter.disconnect()
+    except Exception as e:
+        return _error(f"Zulip send failed: {e}")
 
 
 # --- Registry ---
